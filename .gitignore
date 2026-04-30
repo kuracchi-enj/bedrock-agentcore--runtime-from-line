@@ -1,0 +1,10 @@
+.env
+__pycache__/
+cdk.out/
+infra/.venv/
+.venv/
+strands_agent/.venv/
+tmp-home/
+.DS_Store
+*.pyc
+.pytest_cache/
