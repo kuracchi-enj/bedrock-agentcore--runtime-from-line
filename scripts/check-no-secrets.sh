@@ -6,8 +6,9 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 tracked_files="$(git ls-files)"
+tracked_files_without_self="$(printf '%s\n' "$tracked_files" | rg -v '^scripts/check-no-secrets\.sh$' || true)"
 
-if [ -z "$tracked_files" ]; then
+if [ -z "$tracked_files_without_self" ]; then
   echo "No tracked files found."
   exit 0
 fi
@@ -27,7 +28,7 @@ patterns=(
 failed=0
 
 for pattern in "${patterns[@]}"; do
-  if printf '%s\n' "$tracked_files" | xargs rg -n --pcre2 --color=never "$pattern" >/tmp/check-no-secrets.out 2>/dev/null; then
+  if printf '%s\n' "$tracked_files_without_self" | xargs rg -n --pcre2 --color=never "$pattern" >/tmp/check-no-secrets.out 2>/dev/null; then
     echo "Potential secret match for pattern: $pattern"
     cat /tmp/check-no-secrets.out
     echo
