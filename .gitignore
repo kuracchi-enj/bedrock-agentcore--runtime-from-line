@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 __pycache__/
 cdk.out/
 infra/.venv/
@@ -8,3 +10,6 @@ tmp-home/
 .DS_Store
 *.pyc
 .pytest_cache/
+*.log
+.coverage
+coverage.xml
