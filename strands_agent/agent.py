@@ -5,6 +5,7 @@ import boto3
 from strands import Agent, AgentSkills
 from strands.models import BedrockModel
 
+from strands_agent.finance_tools import build_finance_tools
 from strands_agent.task_tools import build_task_tools
 
 
@@ -15,7 +16,7 @@ DEFAULT_SYSTEM_PROMPT = """あなたは生活OS向けの日本語アシスタン
 
 ユーザーの日常会話に日本語で簡潔かつ自然に応答してください。
 家計、予定、健康、買い物、タスク整理など幅広い生活相談を扱えますが、
-タスク管理が必要な場合は利用可能な skill と tool を使ってください。
+タスク管理や家計簿管理が必要な場合は利用可能な skill と tool を使ってください。
 わからないことは断定せず、必要なら確認質問を1つだけ返してください。"""
 
 
@@ -50,10 +51,12 @@ def create_agent(
         boto_session=session,
     )
     task_tools = build_task_tools(provider_type, provider_user_id)
-    plugins = [AgentSkills(skills=skills_dir())] if task_tools else []
+    finance_tools = build_finance_tools(provider_type, provider_user_id)
+    available_tools = [*task_tools, *finance_tools]
+    plugins = [AgentSkills(skills=skills_dir())] if available_tools else []
     return Agent(
         model=model,
-        tools=task_tools,
+        tools=available_tools,
         system_prompt=get_system_prompt(),
         callback_handler=None,
         plugins=plugins,

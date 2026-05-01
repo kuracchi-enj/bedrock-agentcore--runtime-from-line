@@ -14,6 +14,7 @@ class LineWebhookReceiverStack(Stack):
         scope: Construct,
         construct_id: str,
         task_api_base_url: str,
+        finance_api_base_url: str,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -131,6 +132,7 @@ class LineWebhookReceiverStack(Stack):
                     "AWS_REGION": Stack.of(self).region,
                     "BEDROCK_MODEL_ID": "jp.anthropic.claude-sonnet-4-6",
                     "TASK_API_BASE_URL": task_api_base_url,
+                    "FINANCE_API_BASE_URL": finance_api_base_url,
                 },
                 "LifecycleConfiguration": {
                     "IdleRuntimeSessionTimeout": 900,

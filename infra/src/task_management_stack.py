@@ -127,6 +127,47 @@ class TaskManagementStack(Stack):
         users_table.grant_read_data(task_api_function)
         user_identity_links_table.grant_read_data(task_api_function)
 
+        finance_table = dynamodb.Table(
+            self,
+            "FinanceEntriesTable",
+            table_name="finance-entries",
+            partition_key=dynamodb.Attribute(
+                name="entry_id",
+                type=dynamodb.AttributeType.STRING,
+            ),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+        )
+        finance_table.add_global_secondary_index(
+            index_name="user_id-transaction_at-index",
+            partition_key=dynamodb.Attribute(
+                name="user_id",
+                type=dynamodb.AttributeType.STRING,
+            ),
+            sort_key=dynamodb.Attribute(
+                name="transaction_at",
+                type=dynamodb.AttributeType.STRING,
+            ),
+        )
+
+        finance_api_function = lambda_.Function(
+            self,
+            "FinanceApiFunction",
+            function_name="finance-api-handler",
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            handler="handler.main",
+            code=lambda_.Code.from_asset("infra/lambda_finance_api"),
+            timeout=Duration.seconds(29),
+            environment={
+                "FINANCE_TABLE_NAME": finance_table.table_name,
+                "FINANCE_USER_TRANSACTION_AT_INDEX_NAME": "user_id-transaction_at-index",
+                "USERS_TABLE_NAME": users_table.table_name,
+                "USER_IDENTITY_LINKS_TABLE_NAME": user_identity_links_table.table_name,
+            },
+        )
+        finance_table.grant_read_write_data(finance_api_function)
+        users_table.grant_read_data(finance_api_function)
+        user_identity_links_table.grant_read_data(finance_api_function)
+
         api = apigateway.RestApi(
             self,
             "TaskManagementApi",
@@ -150,7 +191,18 @@ class TaskManagementStack(Stack):
         task_resource.add_method("PUT", task_integration)
         task_resource.add_method("DELETE", task_integration)
 
+        finance_entries_resource = api.root.add_resource("finance-entries")
+        finance_entry_resource = finance_entries_resource.add_resource("{entryId}")
+        finance_integration = apigateway.LambdaIntegration(finance_api_function)
+
+        finance_entries_resource.add_method("POST", finance_integration)
+        finance_entries_resource.add_method("GET", finance_integration)
+        finance_entry_resource.add_method("GET", finance_integration)
+        finance_entry_resource.add_method("PUT", finance_integration)
+        finance_entry_resource.add_method("DELETE", finance_integration)
+
         self.task_api_base_url = f"{api.url}tasks"
+        self.finance_api_base_url = f"{api.url}finance-entries"
 
         CfnOutput(
             self,
@@ -163,6 +215,18 @@ class TaskManagementStack(Stack):
             "TaskManagementTableName",
             value=task_table.table_name,
             description="DynamoDB table name for task management.",
+        )
+        CfnOutput(
+            self,
+            "FinanceEntriesTableName",
+            value=finance_table.table_name,
+            description="DynamoDB table name for finance entries.",
+        )
+        CfnOutput(
+            self,
+            "FinanceEntriesApiBaseUrl",
+            value=self.finance_api_base_url,
+            description="Base URL for the finance entries API.",
         )
         CfnOutput(
             self,

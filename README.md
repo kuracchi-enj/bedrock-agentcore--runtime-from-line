@@ -45,6 +45,8 @@ LINE User
 - API Gateway `task-management-api`: タスク CRUD / 一覧取得 API
 - Lambda `task-api-handler`: タスク API の単一ハンドラー
 - DynamoDB `tasks`: タスク保存用テーブル
+- Lambda `finance-api-handler`: 家計簿 API の単一ハンドラー
+- DynamoDB `finance-entries`: 家計簿データ保存用テーブル
 - DynamoDB `users`: internal user 管理テーブル
 - DynamoDB `user-identity-links`: LINE userId と internal user の対応表
 - Bedrock AgentCore Runtime: Strands Agent の実行基盤
@@ -90,12 +92,15 @@ LINE User
 │   │   ├── handler.py
 │   ├── lambda_task_user_bootstrap/
 │   │   └── handler.py
+│   ├── lambda_finance_api/
+│   │   └── handler.py
 │   └── src/
 │       ├── line_webhook_receiver_stack.py
 │       └── task_management_stack.py
 └── tests/
     ├── test_lambda_processor.py
-    └── test_task_api.py
+    ├── test_task_api.py
+    └── test_finance_api.py
 ```
 
 各ファイルの役割は次の通りです。
@@ -110,6 +115,7 @@ LINE User
 - `infra/lambda_ingress/handler.py`: LINE 署名検証
 - `infra/lambda_processor/handler.py`: AgentCore 呼び出しと返信処理
 - `infra/lambda_task_api/handler.py`: タスク管理 API Lambda
+- `infra/lambda_finance_api/handler.py`: 家計簿 API Lambda
 - `infra/lambda_task_user_bootstrap/handler.py`: 初期ユーザ投入用 Custom Resource Lambda
 
 ## タスク管理 API
@@ -161,6 +167,71 @@ Task API は body や query で `userId` を受け取りません。caller ident
       "dueDate": "2026-05-02T09:00:00+09:00",
       "createdAt": "2026-05-01T10:00:00+00:00",
       "updatedAt": "2026-05-01T10:00:00+00:00"
+    }
+  ]
+}
+```
+
+## 家計簿 API
+
+家計簿データも同じ identity 解決方式で扱います。初期版の API は次の通りです。
+
+- `POST /finance-entries`
+- `GET /finance-entries`
+- `GET /finance-entries/{entryId}`
+- `PUT /finance-entries/{entryId}`
+- `DELETE /finance-entries/{entryId}`
+
+主要項目は次の通りです。
+
+- `entryId`
+- `entryType`: `income` / `expense`
+- `amount`: 正の整数
+- `currency`: 初期版は既定で `JPY`
+- `counterparty`
+- `category`
+- `note`
+- `transactionAt`
+- `createdAt`
+- `updatedAt`
+
+`POST /finance-entries` の例:
+
+```json
+{
+  "entryType": "expense",
+  "amount": 1200,
+  "currency": "JPY",
+  "counterparty": "セブンイレブン",
+  "category": "食費",
+  "note": "昼食",
+  "transactionAt": "2026-05-01T12:30:00+09:00"
+}
+```
+
+`GET /finance-entries` は次の query を受け付けます。
+
+- `entryType`
+- `category`
+- `from`
+- `to`
+
+レスポンス例:
+
+```json
+{
+  "financeEntries": [
+    {
+      "entryId": "2e6935fc-5d9b-48e6-bcf8-0ce3f6d9ccaa",
+      "entryType": "expense",
+      "amount": 1200,
+      "currency": "JPY",
+      "counterparty": "セブンイレブン",
+      "category": "食費",
+      "note": "昼食",
+      "transactionAt": "2026-05-01T12:30:00+09:00",
+      "createdAt": "2026-05-01T03:30:00+00:00",
+      "updatedAt": "2026-05-01T03:30:00+00:00"
     }
   ]
 }
