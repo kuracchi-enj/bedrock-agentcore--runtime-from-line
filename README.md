@@ -10,8 +10,7 @@ LINE Messaging API で受けたテキストメッセージを、Amazon Bedrock A
 4. CDK で API Gateway / Lambda / DynamoDB / AgentCore Runtime をデプロイする
 5. LINE Webhook から AgentCore Runtime を同期呼び出しして返信する
 
-このバージョンでは DynamoDB は監査ログ用途の書き込みのみで使い、会話生成には使いません。
-加えて、Strands Agents の AgentSkills から呼び出せるように、タスク管理用の REST API も CDK で構築します。
+このバージョンでは、LINE 会話ログの監査保存に加えて、Strands Agents の AgentSkills から呼び出せるタスク管理 API と家計簿 API も CDK で構築します。
 
 ## 全体像
 
@@ -25,11 +24,24 @@ LINE User
   -> Lambda2: line-webhook-processor
      - incoming event を DynamoDB に保存
      - text message のみ AgentCore Runtime を同期呼び出し
+     - LINE userId を AgentCore Runtime payload に渡す
      - 応答文を LINE Reply API へ返す
      - outgoing event を DynamoDB に保存
   -> Bedrock AgentCore Runtime
      - DockerImageAsset で publish されたコンテナを実行
-     - Strands Agent + BedrockModel で応答生成
+     - Strands Agent + AgentSkills + task/finance tools で応答生成
+     - Task API / Finance API を caller identity 付きで呼び出す
+  -> API Gateway
+     - /tasks
+     - /finance-entries
+  -> Lambda
+     - task-api-handler
+     - finance-api-handler
+  -> DynamoDB
+     - tasks
+     - finance-entries
+     - users
+     - user-identity-links
   -> Amazon Bedrock
      - Claude Sonnet inference profile を呼び出し
 ```
@@ -77,8 +89,15 @@ LINE User
 │   ├── README.md
 │   ├── requirements.txt
 │   ├── agent.py
+│   ├── finance_tools.py
 │   ├── local_chat.py
-│   └── runtime_app.py
+│   ├── runtime_app.py
+│   ├── task_tools.py
+│   └── skills/
+│       ├── money-management/
+│       │   └── SKILL.md
+│       └── task-management/
+│           └── SKILL.md
 ├── infra/
 │   ├── app.py
 │   ├── requirements.txt
@@ -108,6 +127,8 @@ LINE User
 - `generate_line_signing_key.py`: LINE assertion signing key 用の RSA JWK 生成
 - `generate_jwt.py`: channel access token v2.1 発行用 JWT 生成
 - `strands_agent/agent.py`: Strands Agent 定義
+- `strands_agent/task_tools.py`: タスク API 呼び出し tool
+- `strands_agent/finance_tools.py`: 家計簿 API 呼び出し tool
 - `strands_agent/local_chat.py`: stdin -> agent -> stdout のローカル検証
 - `strands_agent/runtime_app.py`: AgentCore Runtime の entrypoint
 - `infra/src/line_webhook_receiver_stack.py`: CDK スタック本体
@@ -517,6 +538,13 @@ aws sts get-caller-identity
 printf '今日やることを3つに整理して' | python -m strands_agent.local_chat
 ```
 
+Task/Finance tools まで有効化したい場合は、AgentCore Runtime と同様の環境変数を与えます。
+
+```bash
+export TASK_API_BASE_URL=https://example.execute-api.ap-northeast-1.amazonaws.com/prod/tasks
+export FINANCE_API_BASE_URL=https://example.execute-api.ap-northeast-1.amazonaws.com/prod/finance-entries
+```
+
 ### 6-2. Docker 単体確認
 
 ```bash
@@ -545,6 +573,12 @@ curl -i -X POST http://localhost:8080/invocations \
 
 ```bash
 python -m unittest tests/test_lambda_processor.py
+```
+
+Task / Finance API も含めて確認する場合:
+
+```bash
+python -m unittest tests/test_lambda_processor.py tests/test_task_api.py tests/test_finance_api.py
 ```
 
 このテストでは次を確認しています。
@@ -577,8 +611,19 @@ cdk synth
 
 ### 8-3. deploy
 
+最初にタスク/家計簿側をデプロイします。
+
 ```bash
-cdk deploy
+cdk deploy TaskManagementStack \
+  --parameters InitialUserId=life-os-user-001 \
+  --parameters InitialUserDisplayName=kuracchi \
+  --parameters InitialLineUserId=Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+次に AgentCore Runtime と LINE webhook 側をデプロイします。
+
+```bash
+cdk deploy LineWebhookReceiverStack
 ```
 
 このスタックでは `DockerImageAsset` を使っているため、`cdk deploy` 時に次が自動で行われます。
@@ -593,6 +638,8 @@ cdk deploy
 - `LifeOsAgentCoreRuntimeArn`
 - `LifeOsAgentCoreRuntimeId`
 - `LifeOsAgentCoreRuntimeVersion`
+- `TaskManagementApiBaseUrl`
+- `FinanceEntriesApiBaseUrl`
 
 ## 9. LINE Webhook を設定する
 
@@ -654,10 +701,10 @@ aws bedrock-agentcore-control get-agent-runtime-endpoint \
 ```bash
 aws bedrock-agentcore invoke-agent-runtime \
   --agent-runtime-arn <LifeOsAgentCoreRuntimeArn> \
-  --runtime-session-id test-session-v2-20260430-000000001 \
+  --runtime-session-id test-session-v3-20260502-000000001 \
   --content-type application/json \
   --accept application/json \
-  --payload '{"prompt":"こんにちは"}' \
+  --payload '{"prompt":"こんにちは","identity":{"providerType":"line","providerUserId":"Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}' \
   /tmp/agentcore-output.json \
   --region ap-northeast-1
 ```
@@ -759,11 +806,12 @@ Runtime 側の設定です。
 
 ### Strands Agent
 
-Agent の初期役割です。
+Agent の現在の役割です。
 
 - 生活 OS 向けの汎用日本語会話アシスタント
 - 家計、予定、健康、買い物、タスク整理など幅広い生活相談
-- この v1 では tools や外部データ参照は使わない
+- Task API と Finance API を caller identity 付き tool 経由で呼び出せる
+- `task-management` と `money-management` の AgentSkills を使える
 
 ### Session 設計
 
@@ -774,7 +822,7 @@ Agent の初期役割です。
 例:
 
 ```text
-<LINE userId>:v2
+<LINE userId>:v3
 ```
 
 この仕組みを入れている理由です。
@@ -899,7 +947,8 @@ aws logs tail <agentcore-log-group> --since 10m --follow --region ap-northeast-1
 ## 16. 今後の拡張候補
 
 - DynamoDB を読み側でも使って会話履歴を補強する
-- 家計簿や予定管理の tool を追加する
+- 家計簿の集計 API を追加する
+- 予定管理の tool を追加する
 - `runtime_session_id` を DynamoDB outgoing にも保存する
 - CloudWatch metrics / alarms を追加する
 - CI から `cdk deploy` できるようにする
