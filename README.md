@@ -11,6 +11,7 @@ LINE Messaging API で受けたテキストメッセージを、Amazon Bedrock A
 5. LINE Webhook から AgentCore Runtime を同期呼び出しして返信する
 
 このバージョンでは DynamoDB は監査ログ用途の書き込みのみで使い、会話生成には使いません。
+加えて、Strands Agents の AgentSkills から呼び出せるように、タスク管理用の REST API も CDK で構築します。
 
 ## 全体像
 
@@ -41,6 +42,11 @@ LINE User
 - Lambda1 `line-webhook-receiver`: LINE 署名検証と Lambda2 への委譲
 - Lambda2 `line-webhook-processor`: DynamoDB 保存、AgentCore 呼び出し、LINE reply 実行
 - DynamoDB `line-conversation-events`: incoming / outgoing イベント監査ログ
+- API Gateway `task-management-api`: タスク CRUD / 一覧取得 API
+- Lambda `task-api-handler`: タスク API の単一ハンドラー
+- DynamoDB `tasks`: タスク保存用テーブル
+- DynamoDB `users`: internal user 管理テーブル
+- DynamoDB `user-identity-links`: LINE userId と internal user の対応表
 - Bedrock AgentCore Runtime: Strands Agent の実行基盤
 - DockerImageAsset: AgentCore Runtime 用コンテナイメージの build / publish
 - Secrets Manager:
@@ -80,10 +86,16 @@ LINE User
 │   ├── lambda_processor/
 │   │   ├── handler.py
 │   │   └── requirements.txt
+│   ├── lambda_task_api/
+│   │   ├── handler.py
+│   ├── lambda_task_user_bootstrap/
+│   │   └── handler.py
 │   └── src/
-│       └── line_webhook_receiver_stack.py
+│       ├── line_webhook_receiver_stack.py
+│       └── task_management_stack.py
 └── tests/
-    └── test_lambda_processor.py
+    ├── test_lambda_processor.py
+    └── test_task_api.py
 ```
 
 各ファイルの役割は次の通りです。
@@ -94,8 +106,93 @@ LINE User
 - `strands_agent/local_chat.py`: stdin -> agent -> stdout のローカル検証
 - `strands_agent/runtime_app.py`: AgentCore Runtime の entrypoint
 - `infra/src/line_webhook_receiver_stack.py`: CDK スタック本体
+- `infra/src/task_management_stack.py`: タスク管理 API の CDK スタック
 - `infra/lambda_ingress/handler.py`: LINE 署名検証
 - `infra/lambda_processor/handler.py`: AgentCore 呼び出しと返信処理
+- `infra/lambda_task_api/handler.py`: タスク管理 API Lambda
+- `infra/lambda_task_user_bootstrap/handler.py`: 初期ユーザ投入用 Custom Resource Lambda
+
+## タスク管理 API
+
+初期版では、AgentSkills から呼びやすい最小構成として、公開 REST API の CRUD + 一覧を提供します。
+
+- `POST /tasks`
+- `GET /tasks`
+- `GET /tasks/{taskId}`
+- `PUT /tasks/{taskId}`
+- `DELETE /tasks/{taskId}`
+
+タスク項目は次の通りです。
+
+- `taskId`
+- `title`
+- `description`
+- `status`: `todo` / `in_progress` / `done`
+- `dueDate`
+- `createdAt`
+- `updatedAt`
+
+`POST /tasks` の例:
+
+```json
+{
+  "title": "牛乳を買う",
+  "description": "帰宅前にスーパーへ寄る",
+  "status": "todo",
+  "dueDate": "2026-05-02T09:00:00+09:00"
+}
+```
+
+Task API は body や query で `userId` を受け取りません。caller identity をヘッダで受け、`user-identity-links` から internal user を解決します。
+
+- `X-Provider-Type: line`
+- `X-Provider-User-Id: <LINE userId>`
+
+`GET /tasks` のレスポンス例:
+
+```json
+{
+  "tasks": [
+    {
+      "taskId": "7d9d21f7-2d5a-4fa7-8e2e-2ab9bfe9f55c",
+      "title": "牛乳を買う",
+      "description": "帰宅前にスーパーへ寄る",
+      "status": "todo",
+      "dueDate": "2026-05-02T09:00:00+09:00",
+      "createdAt": "2026-05-01T10:00:00+00:00",
+      "updatedAt": "2026-05-01T10:00:00+00:00"
+    }
+  ]
+}
+```
+
+## 初期ユーザ投入
+
+`TaskManagementStack` では deploy 時に初期ユーザと LINE 連携情報を投入します。再デプロイ時も同じ値で upsert されます。
+
+```bash
+cdk deploy TaskManagementStack \
+  --parameters InitialUserId=life-os-user-001 \
+  --parameters InitialUserDisplayName=kuracchi \
+  --parameters InitialLineUserId=Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+## 公開前チェック
+
+GitHub などへ push する前に、少なくとも次を確認してください。
+
+- `.env` を commit しない
+- `cdk.out/`, `.venv/`, `tmp-home/` を commit しない
+- LINE channel secret / access token / private JWK を tracked file に入れない
+- 実ユーザ向けの Bearer token や AWS credential を tracked file に入れない
+
+簡易チェック用に次のスクリプトを置いています。
+
+```bash
+bash scripts/check-no-secrets.sh
+```
+
+このスクリプトは tracked file だけを対象に、典型的な secret パターンが入っていないかを検査します。
 
 ## 前提条件
 

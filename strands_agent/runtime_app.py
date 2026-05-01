@@ -9,14 +9,19 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 app = BedrockAgentCoreApp()
-agent = create_agent()
 
 
 @app.entrypoint
 def invoke_agent(payload, context):
     prompt = ""
+    provider_type = None
+    provider_user_id = None
     if isinstance(payload, dict):
         prompt = str(payload.get("prompt", "")).strip()
+        identity = payload.get("identity")
+        if isinstance(identity, dict):
+            provider_type = identity.get("providerType")
+            provider_user_id = identity.get("providerUserId")
 
     if not prompt:
         return {
@@ -31,6 +36,10 @@ def invoke_agent(payload, context):
         True,
     )
 
+    agent = create_agent(
+        provider_type=provider_type,
+        provider_user_id=provider_user_id,
+    )
     response = agent(prompt)
     text = extract_text(response)
     return {

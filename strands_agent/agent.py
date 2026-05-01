@@ -1,8 +1,11 @@
 import os
+from pathlib import Path
 
 import boto3
-from strands import Agent
+from strands import Agent, AgentSkills
 from strands.models import BedrockModel
+
+from strands_agent.task_tools import build_task_tools
 
 
 DEFAULT_AWS_REGION = "us-east-1"
@@ -12,7 +15,7 @@ DEFAULT_SYSTEM_PROMPT = """あなたは生活OS向けの日本語アシスタン
 
 ユーザーの日常会話に日本語で簡潔かつ自然に応答してください。
 家計、予定、健康、買い物、タスク整理など幅広い生活相談を扱えますが、
-このバージョンでは外部ツールや外部データ参照は使いません。
+タスク管理が必要な場合は利用可能な skill と tool を使ってください。
 わからないことは断定せず、必要なら確認質問を1つだけ返してください。"""
 
 
@@ -32,16 +35,28 @@ def get_system_prompt() -> str:
     return os.environ.get("AGENT_SYSTEM_PROMPT", DEFAULT_SYSTEM_PROMPT)
 
 
-def create_agent() -> Agent:
+def skills_dir() -> str:
+    return str(Path(__file__).resolve().parent / "skills")
+
+
+def create_agent(
+    *,
+    provider_type: str | None = None,
+    provider_user_id: str | None = None,
+) -> Agent:
     session = boto3.session.Session(region_name=get_region())
     model = BedrockModel(
         model_id=get_model_id(),
         boto_session=session,
     )
+    task_tools = build_task_tools(provider_type, provider_user_id)
+    plugins = [AgentSkills(skills=skills_dir())] if task_tools else []
     return Agent(
         model=model,
+        tools=task_tools,
         system_prompt=get_system_prompt(),
         callback_handler=None,
+        plugins=plugins,
     )
 
 

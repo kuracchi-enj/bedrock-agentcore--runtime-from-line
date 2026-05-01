@@ -114,7 +114,16 @@ class LambdaProcessorTests(unittest.TestCase):
         self.assertEqual(response["reply_status"], "success")
         self.assertEqual(len(self.agentcore_payloads), 1)
         self.assertEqual(self.agentcore_payloads[0]["runtimeSessionId"], "U123:v2")
-        self.assertEqual(json.loads(self.agentcore_payloads[0]["payload"].decode("utf-8")), {"prompt": "こんにちは"})
+        self.assertEqual(
+            json.loads(self.agentcore_payloads[0]["payload"].decode("utf-8")),
+            {
+                "prompt": "こんにちは",
+                "identity": {
+                    "providerType": "line",
+                    "providerUserId": "U123",
+                },
+            },
+        )
         self.assertEqual(self.line_replies[0]["messages"][0]["text"], "Agent response")
         self.assertEqual([item["event_kind"] for item in self.table.items], ["incoming", "outgoing"])
         self.assertEqual(self.table.items[1]["text"], "Agent response")

@@ -180,14 +180,22 @@ def parse_agentcore_response_body(body: str) -> str:
     raise ValueError("agentcore response did not contain a text message")
 
 
-def invoke_agentcore_runtime(runtime_session_id: str, text: str) -> str:
+def invoke_agentcore_runtime(runtime_session_id: str, line_user_id: str, text: str) -> str:
     runtime_arn = os.environ["AGENTCORE_RUNTIME_ARN"]
     response = agentcore_client().invoke_agent_runtime(
         agentRuntimeArn=runtime_arn,
         runtimeSessionId=runtime_session_id,
         contentType="application/json",
         accept="application/json",
-        payload=json.dumps({"prompt": text}).encode("utf-8"),
+        payload=json.dumps(
+            {
+                "prompt": text,
+                "identity": {
+                    "providerType": "line",
+                    "providerUserId": line_user_id,
+                },
+            }
+        ).encode("utf-8"),
     )
     status_code = response.get("statusCode", 500)
     body = response["response"].read().decode("utf-8")
@@ -223,14 +231,15 @@ def main(event, context):
 
         reply_attempted += 1
         runtime_session_id = get_runtime_session_id(line_event)
+        line_user_id = (line_event.get("source") or {}).get("userId")
         reply_text = get_fallback_reply_text()
         agentcore_success = False
 
         try:
-            if not runtime_session_id:
+            if not runtime_session_id or not line_user_id:
                 raise ValueError("LINE userId is required for runtime session")
 
-            reply_text = invoke_agentcore_runtime(runtime_session_id, text)
+            reply_text = invoke_agentcore_runtime(runtime_session_id, line_user_id, text)
             agentcore_success = True
         except Exception:
             logger.exception(

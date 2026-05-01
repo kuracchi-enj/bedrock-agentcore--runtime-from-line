@@ -9,7 +9,13 @@ from constructs import Construct
 
 
 class LineWebhookReceiverStack(Stack):
-    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        task_api_base_url: str,
+        **kwargs,
+    ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
         def bundled_python_asset(path: str) -> lambda_.Code:
@@ -124,6 +130,7 @@ class LineWebhookReceiverStack(Stack):
                     "AGENT_APP_NAME": "life-os-japanese-assistant",
                     "AWS_REGION": Stack.of(self).region,
                     "BEDROCK_MODEL_ID": "jp.anthropic.claude-sonnet-4-6",
+                    "TASK_API_BASE_URL": task_api_base_url,
                 },
                 "LifecycleConfiguration": {
                     "IdleRuntimeSessionTimeout": 900,
@@ -155,7 +162,7 @@ class LineWebhookReceiverStack(Stack):
                 "AGENTCORE_RUNTIME_ID": agentcore_runtime_id,
                 "AGENTCORE_AWS_REGION": Stack.of(self).region,
                 "AGENTCORE_FALLBACK_REPLY_TEXT": "今は応答を生成できませんでした。少し時間をおいてもう一度送ってください。",
-                "AGENTCORE_SESSION_NAMESPACE": "v2",
+                "AGENTCORE_SESSION_NAMESPACE": "v3",
             },
         )
         channel_access_token.grant_read(processor_function)

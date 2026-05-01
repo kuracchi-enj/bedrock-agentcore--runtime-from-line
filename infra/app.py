@@ -2,13 +2,20 @@
 import aws_cdk as cdk
 
 from src.line_webhook_receiver_stack import LineWebhookReceiverStack
+from src.task_management_stack import TaskManagementStack
 
 
 app = cdk.App()
 
+task_management_stack = TaskManagementStack(
+    app,
+    "TaskManagementStack",
+)
+
 LineWebhookReceiverStack(
     app,
     "LineWebhookReceiverStack",
+    task_api_base_url=task_management_stack.task_api_base_url,
 )
 
 app.synth()
