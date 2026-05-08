@@ -1,6 +1,6 @@
 # bedrock-agentcore--runtime-from-line
 
-LINE Messaging API で受けたテキストメッセージを、Amazon Bedrock AgentCore Runtime 上で動かした Strands Agent に渡して応答し、返信結果と受信イベントを DynamoDB に保存するサンプルです。
+LINE Messaging API で受けたテキストメッセージや画像メッセージを、Amazon Bedrock AgentCore Runtime 上で動かした Strands Agent に渡して応答し、返信結果と受信イベントを DynamoDB に保存するサンプルです。
 
 このリポジトリでは次の流れを最小構成で実装しています。
 
@@ -10,7 +10,7 @@ LINE Messaging API で受けたテキストメッセージを、Amazon Bedrock A
 4. CDK で API Gateway / Lambda / DynamoDB / AgentCore Runtime をデプロイする
 5. LINE Webhook から AgentCore Runtime を同期呼び出しして返信する
 
-このバージョンでは、LINE 会話ログの監査保存に加えて、Strands Agents の AgentSkills から呼び出せるタスク管理 API と家計簿 API も CDK で構築します。
+このバージョンでは、LINE 会話ログの監査保存に加えて、Strands Agents の AgentSkills から呼び出せるタスク管理 API、家計簿 API、Google Calendar 連携のスケジュール API、さらに Cognito 認証付きダッシュボードも CDK で構築します。
 
 ## 全体像
 
@@ -23,20 +23,31 @@ LINE User
      - payload を Lambda2 に同期委譲
   -> Lambda2: line-webhook-processor
      - incoming event を DynamoDB に保存
-     - text message のみ AgentCore Runtime を同期呼び出し
+     - text と image message を AgentCore Runtime に同期連携
+     - image は LINE content API から取得して S3 に保存
      - LINE userId を AgentCore Runtime payload に渡す
      - 応答文を LINE Reply API へ返す
      - outgoing event を DynamoDB に保存
   -> Bedrock AgentCore Runtime
      - DockerImageAsset で publish されたコンテナを実行
-     - Strands Agent + AgentSkills + task/finance tools で応答生成
+     - Strands Agent + AgentSkills + task/finance/schedule tools で応答生成
+     - image は S3 から読み出して multimodal input としてモデルへ渡す
      - Task API / Finance API を caller identity 付きで呼び出す
+     - Schedule API 経由で Google Calendar を参照・更新する
   -> API Gateway
      - /tasks
      - /finance-entries
+     - /schedule-events
+  -> DashboardStack
+     - S3 + CloudFront で静的ダッシュボードを配信
+     - Cognito User Pool でログイン
+     - API Gateway /dashboard/* を Cognito 保護付きで公開
+     - dashboard-read-api-handler で task / finance / schedule を read-only 取得
   -> Lambda
      - task-api-handler
      - finance-api-handler
+     - schedule-api-handler
+     - dashboard-read-api-handler
   -> DynamoDB
      - tasks
      - finance-entries
@@ -54,18 +65,27 @@ LINE User
 - Lambda1 `line-webhook-receiver`: LINE 署名検証と Lambda2 への委譲
 - Lambda2 `line-webhook-processor`: DynamoDB 保存、AgentCore 呼び出し、LINE reply 実行
 - DynamoDB `line-conversation-events`: incoming / outgoing イベント監査ログ
+- S3 `line-content`: LINE 画像保存用バケット
 - API Gateway `task-management-api`: タスク CRUD / 一覧取得 API
+- API Gateway `life-os-dashboard-api`: Cognito 保護付き read-only dashboard API
 - Lambda `task-api-handler`: タスク API の単一ハンドラー
 - DynamoDB `tasks`: タスク保存用テーブル
 - Lambda `finance-api-handler`: 家計簿 API の単一ハンドラー
+- Lambda `schedule-api-handler`: Google Calendar facade API の単一ハンドラー
+- Lambda `dashboard-read-api-handler`: Dashboard 向け read-only API
 - DynamoDB `finance-entries`: 家計簿データ保存用テーブル
 - DynamoDB `users`: internal user 管理テーブル
 - DynamoDB `user-identity-links`: LINE userId と internal user の対応表
+- S3 `dashboard`: 静的ダッシュボード配信用バケット
+- CloudFront `dashboard`: ダッシュボード配信
+- Cognito User Pool: ダッシュボード認証
 - Bedrock AgentCore Runtime: Strands Agent の実行基盤
 - DockerImageAsset: AgentCore Runtime 用コンテナイメージの build / publish
 - Secrets Manager:
   - `line-webhook-receiver/channel-secret`
   - `line-webhook-receiver/channel-access-token`
+  - `google-calendar/client-secret`
+  - `google-calendar/refresh-token`
 
 この構成を選んだ理由は次の通りです。
 
@@ -82,6 +102,10 @@ LINE User
 ├── cdk.json
 ├── requirements.txt
 ├── .env.example
+├── frontend/
+│   ├── index.html
+│   ├── app.js
+│   └── styles.css
 ├── generate_line_signing_key.py
 ├── generate_jwt.py
 ├── strands_agent/
@@ -92,9 +116,12 @@ LINE User
 │   ├── finance_tools.py
 │   ├── local_chat.py
 │   ├── runtime_app.py
+│   ├── schedule_tools.py
 │   ├── task_tools.py
 │   └── skills/
 │       ├── money-management/
+│       │   └── SKILL.md
+│       ├── schedule-management/
 │       │   └── SKILL.md
 │       └── task-management/
 │           └── SKILL.md
@@ -113,11 +140,27 @@ LINE User
 │   │   └── handler.py
 │   ├── lambda_finance_api/
 │   │   └── handler.py
+│   ├── lambda_schedule_api/
+│   │   └── handler.py
+│   ├── lambda_dashboard_api/
+│   │   └── handler.py
+│   ├── lambda_shared/
+│   │   └── python/
+│   │       └── life_os_shared/
+│   │           ├── common.py
+│   │           ├── finance.py
+│   │           ├── identity.py
+│   │           ├── schedule.py
+│   │           └── tasks.py
 │   └── src/
+│       ├── dashboard_stack.py
 │       ├── line_webhook_receiver_stack.py
 │       └── task_management_stack.py
 └── tests/
+    ├── test_dashboard_api.py
     ├── test_lambda_processor.py
+    ├── test_runtime_app.py
+    ├── test_schedule_api.py
     ├── test_task_api.py
     └── test_finance_api.py
 ```
@@ -129,14 +172,21 @@ LINE User
 - `strands_agent/agent.py`: Strands Agent 定義
 - `strands_agent/task_tools.py`: タスク API 呼び出し tool
 - `strands_agent/finance_tools.py`: 家計簿 API 呼び出し tool
+- `strands_agent/schedule_tools.py`: スケジュール API 呼び出し tool
+- `strands_agent/time_tools.py`: 現在日時取得 tool
 - `strands_agent/local_chat.py`: stdin -> agent -> stdout のローカル検証
-- `strands_agent/runtime_app.py`: AgentCore Runtime の entrypoint
-- `infra/src/line_webhook_receiver_stack.py`: CDK スタック本体
+- `strands_agent/runtime_app.py`: AgentCore Runtime の entrypoint。S3 上の画像を multimodal input に変換して実行
+- `frontend/app.js`: Cognito Hosted UI + PKCE でログインし、ダッシュボード API を読む SPA
+- `infra/src/line_webhook_receiver_stack.py`: LINE webhook / AgentCore Runtime 側の CDK スタック
 - `infra/src/task_management_stack.py`: タスク管理 API の CDK スタック
+- `infra/src/dashboard_stack.py`: ダッシュボード配信 / Cognito / dashboard API の CDK スタック
 - `infra/lambda_ingress/handler.py`: LINE 署名検証
 - `infra/lambda_processor/handler.py`: AgentCore 呼び出しと返信処理
 - `infra/lambda_task_api/handler.py`: タスク管理 API Lambda
 - `infra/lambda_finance_api/handler.py`: 家計簿 API Lambda
+- `infra/lambda_schedule_api/handler.py`: Google Calendar facade API Lambda
+- `infra/lambda_dashboard_api/handler.py`: Cognito 保護付き dashboard read API Lambda
+- `infra/lambda_shared/python/life_os_shared/`: Lambda 間で共有する read / identity helper
 - `infra/lambda_task_user_bootstrap/handler.py`: 初期ユーザ投入用 Custom Resource Lambda
 
 ## タスク管理 API
@@ -230,6 +280,51 @@ Task API は body や query で `userId` を受け取りません。caller ident
 }
 ```
 
+## スケジュール API
+
+Google Calendar を主データ源として扱う facade API です。初期版の API は次の通りです。
+
+- `POST /schedule-events`
+- `GET /schedule-events`
+- `GET /schedule-events/{eventId}`
+- `PUT /schedule-events/{eventId}`
+- `DELETE /schedule-events/{eventId}`
+
+主要項目は次の通りです。
+
+- `eventId`
+- `title`
+- `description`
+- `startAt`
+- `endAt`
+- `allDay`
+- `location`
+- `scheduleType`: `general` / `billing` / `salary`
+- `managedByLifeOs`
+- `createdAt`
+- `updatedAt`
+
+`POST /schedule-events` の例:
+
+```json
+{
+  "title": "カード支払日",
+  "startAt": "2026-05-27",
+  "allDay": true,
+  "scheduleType": "billing",
+  "description": "メインカードの引き落とし日"
+}
+```
+
+`GET /schedule-events` は次の query を受け付けます。
+
+- `from`
+- `to`
+- `scheduleType`
+- `q`
+
+一覧取得は Google Calendar 上の既存予定も含めて返します。`managedByLifeOs=true` のものが Life OS から作成した予定です。
+
 `GET /finance-entries` は次の query を受け付けます。
 
 - `entryType`
@@ -266,8 +361,36 @@ Task API は body や query で `userId` を受け取りません。caller ident
 cdk deploy TaskManagementStack \
   --parameters InitialUserId=life-os-user-001 \
   --parameters InitialUserDisplayName=kuracchi \
-  --parameters InitialLineUserId=Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  --parameters InitialLineUserId=Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \
+  --parameters GoogleCalendarClientId=149215056848-nt9j55glaeir1852p48em6pka628dhd5.apps.googleusercontent.com
 ```
+
+Google Calendar 連携を使う場合は、事前に Secrets Manager に次を用意します。
+
+- `google-calendar/client-secret`
+- `google-calendar/refresh-token`
+
+## ダッシュボード API
+
+ダッシュボードは専用の read-only API を使います。既存の LINE / AgentSkills 用 API をブラウザから直接叩かない設計です。
+
+- `POST /dashboard/bootstrap-link`
+- `GET /dashboard/summary`
+- `GET /dashboard/tasks`
+- `GET /dashboard/finance-entries`
+- `GET /dashboard/schedule-events`
+
+認証は Cognito User Pool JWT です。`Authorization: Bearer <id token>` を付けて呼びます。
+
+`bootstrap-link` は、初回ログイン時に `COGNITO#<sub>` と既存 internal user を `user-identity-links` に自動登録する補助 API です。フロントエンドはログイン後に最初にこれを実行してから一覧取得へ進みます。
+
+現在のダッシュボード UI は次を表示します。
+
+- task 一覧
+- finance 一覧
+- summary
+
+schedule API 自体は残していますが、現在のダッシュボード UI では表示していません。
 
 ## 公開前チェック
 
@@ -543,6 +666,7 @@ Task/Finance tools まで有効化したい場合は、AgentCore Runtime と同�
 ```bash
 export TASK_API_BASE_URL=https://example.execute-api.ap-northeast-1.amazonaws.com/prod/tasks
 export FINANCE_API_BASE_URL=https://example.execute-api.ap-northeast-1.amazonaws.com/prod/finance-entries
+export SCHEDULE_API_BASE_URL=https://example.execute-api.ap-northeast-1.amazonaws.com/prod/schedule-events
 ```
 
 ### 6-2. Docker 単体確認
@@ -572,18 +696,16 @@ curl -i -X POST http://localhost:8080/invocations \
 ## 7. Lambda ロジックのローカルテスト
 
 ```bash
-python -m unittest tests/test_lambda_processor.py
-```
-
-Task / Finance API も含めて確認する場合:
-
-```bash
-python -m unittest tests/test_lambda_processor.py tests/test_task_api.py tests/test_finance_api.py
+python -m unittest tests/test_lambda_processor.py tests/test_runtime_app.py tests/test_task_api.py tests/test_finance_api.py tests/test_schedule_api.py tests/test_dashboard_api.py tests/test_time_tools.py
 ```
 
 このテストでは次を確認しています。
 
 - text message 受信時に AgentCore 応答を LINE reply payload に使う
+- image message 受信時に LINE content API から画像を取得して S3 に保存する
+- image attachment を AgentCore Runtime 向け multimodal payload に変換する
+- Google Calendar facade API が create/list/update/delete を正しく変換する
+- dashboard API が Cognito `sub` から internal user を解決する
 - AgentCore 失敗時にフォールバック文言を返す
 - non-text event は保存のみ行う
 - `AGENTCORE_SESSION_NAMESPACE` を使った session ID 合成
@@ -611,19 +733,33 @@ cdk synth
 
 ### 8-3. deploy
 
-最初にタスク/家計簿側をデプロイします。
+最初にタスク/家計簿/スケジュール側をデプロイします。
 
 ```bash
 cdk deploy TaskManagementStack \
   --parameters InitialUserId=life-os-user-001 \
   --parameters InitialUserDisplayName=kuracchi \
-  --parameters InitialLineUserId=Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  --parameters InitialLineUserId=Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \
+  --parameters GoogleCalendarClientId=149215056848-nt9j55glaeir1852p48em6pka628dhd5.apps.googleusercontent.com
 ```
 
 次に AgentCore Runtime と LINE webhook 側をデプロイします。
 
 ```bash
 cdk deploy LineWebhookReceiverStack
+```
+
+最後にダッシュボードをデプロイします。
+
+```bash
+cdk deploy DashboardStack
+```
+
+`DashboardStack` には Cognito Hosted UI domain prefix parameter があります。既定値が競合したら変更します。
+
+```bash
+cdk deploy DashboardStack \
+  --parameters DashboardCognitoDomainPrefix=life-os-dashboard-yourname
 ```
 
 このスタックでは `DockerImageAsset` を使っているため、`cdk deploy` 時に次が自動で行われます。
@@ -635,11 +771,28 @@ cdk deploy LineWebhookReceiverStack
 デプロイ後の主な output:
 
 - `LineWebhookUrl`
+- `LineContentBucketName`
 - `LifeOsAgentCoreRuntimeArn`
 - `LifeOsAgentCoreRuntimeId`
 - `LifeOsAgentCoreRuntimeVersion`
 - `TaskManagementApiBaseUrl`
 - `FinanceEntriesApiBaseUrl`
+- `ScheduleEventsApiBaseUrl`
+- `DashboardUrl`
+- `DashboardApiBaseUrl`
+- `DashboardCognitoUserPoolId`
+- `DashboardCognitoUserPoolClientId`
+- `DashboardCognitoHostedUiBaseUrl`
+
+### 8-4. ダッシュボード更新時の注意
+
+`TaskManagementStack` と `DashboardStack` の間で cross-stack 参照がある変更をしている最中は、通常 deploy だと依存 stack の更新順で詰まることがあります。
+
+ダッシュボードだけ更新したい時は、必要に応じて次を使います。
+
+```bash
+cdk deploy DashboardStack --exclusively
+```
 
 ## 9. LINE Webhook を設定する
 
@@ -677,7 +830,50 @@ Messaging API reference には `POST /v2/bot/channel/webhook/test` もありま�
 - Messaging API reference: Test webhook endpoint  
   https://developers.line.biz/en/reference/messaging-api/nojs/#test-webhook-endpoint
 
-## 10. デプロイ後の確認
+## 10. ダッシュボードの初期セットアップ
+
+### 10-1. Cognito User Pool に管理者ユーザを作る
+
+初期状態では self sign-up は無効です。管理者が User Pool に 1 ユーザを作成します。
+
+```bash
+aws cognito-idp admin-create-user \
+  --user-pool-id <DashboardCognitoUserPoolId> \
+  --username your-email@example.com \
+  --user-attributes Name=email,Value=your-email@example.com Name=email_verified,Value=true \
+  --temporary-password 'TempPassword123!' \
+  --message-action SUPPRESS \
+  --region ap-northeast-1
+```
+
+初回パスワード変更 UI はまだ作っていないため、ダッシュボードへそのままログインしたい場合は恒久パスワードを設定します。
+
+```bash
+aws cognito-idp admin-set-user-password \
+  --user-pool-id <DashboardCognitoUserPoolId> \
+  --username your-email@example.com \
+  --password 'YourStrongPassword123!' \
+  --permanent \
+  --region ap-northeast-1
+```
+
+### 10-2. Dashboard にログインする
+
+- `DashboardUrl` を開く
+- Cognito Hosted UI でログインする
+- 初回ログイン時は `/dashboard/bootstrap-link` が自動で走り、`COGNITO#<sub>` と既存 internal user が紐付く
+
+### 10-3. Dashboard の表示内容
+
+現在の Dashboard では次を表示します。
+
+- summary
+- task 一覧
+- finance 一覧
+
+task と finance の日時表示は `yyyy/mm/dd (w) HH:MM` に揃えています。
+
+## 11. デプロイ後の確認
 
 ### 10-1. AgentCore Runtime の状態確認
 
@@ -701,7 +897,7 @@ aws bedrock-agentcore-control get-agent-runtime-endpoint \
 ```bash
 aws bedrock-agentcore invoke-agent-runtime \
   --agent-runtime-arn <LifeOsAgentCoreRuntimeArn> \
-  --runtime-session-id test-session-v3-20260502-000000001 \
+  --runtime-session-id test-session-v4-20260502-000000001 \
   --content-type application/json \
   --accept application/json \
   --payload '{"prompt":"こんにちは","identity":{"providerType":"line","providerUserId":"Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}' \
@@ -720,6 +916,7 @@ cat /tmp/agentcore-output.json
 - incoming が DynamoDB に保存される
 - AgentCore 応答が LINE に返る
 - outgoing も DynamoDB に保存される
+- image message の場合は S3 にも保存される
 
 ```bash
 aws dynamodb scan \
@@ -728,13 +925,19 @@ aws dynamodb scan \
   --region ap-northeast-1
 ```
 
-## 11. AWS インフラの詳細解説
+## 12. AWS インフラの詳細解説
 
 ### API Gateway
 
 - パスは `POST /line/webhook`
 - LINE Platform からの受信口
 - ルーティング先は `line-webhook-receiver`
+
+Dashboard 側は別 API Gateway を使います。
+
+- パスは `/dashboard/*`
+- Cognito User Pool authorizer で保護
+- ブラウザから直接使う read-only API
 
 ### Lambda1: `line-webhook-receiver`
 
@@ -755,13 +958,14 @@ aws dynamodb scan \
 役割です。
 
 - incoming イベントを DynamoDB へ保存
-- text message のみ AgentCore Runtime を同期呼び出し
+- text message はそのまま AgentCore Runtime を同期呼び出し
+- image message は LINE content API から取得して S3 保存後に AgentCore Runtime を同期呼び出し
 - Agent 応答またはフォールバックを LINE Reply API へ送る
 - outgoing イベントを DynamoDB へ保存
 
-非 text event の扱いです。
+非 text/image event の扱いです。
 
-- 画像、スタンプ、follow などは保存のみ
+- スタンプ、follow などは保存のみ
 - LINE 返信はしない
 
 ### DynamoDB `line-conversation-events`
@@ -785,6 +989,11 @@ aws dynamodb scan \
 - `event_kind`
 - `webhook_event_id`
 - `message_type`
+- `line_message_id`
+- `content_provider_type`
+- `content_type`
+- `s3_bucket`
+- `s3_key`
 - `text`
 - `source_type`
 - `line_user_id`
@@ -810,8 +1019,10 @@ Agent の現在の役割です。
 
 - 生活 OS 向けの汎用日本語会話アシスタント
 - 家計、予定、健康、買い物、タスク整理など幅広い生活相談
-- Task API と Finance API を caller identity 付き tool 経由で呼び出せる
-- `task-management` と `money-management` の AgentSkills を使える
+- 画像を読み取ってタスク化、家計簿記録、スケジュール登録に繋げられる
+- Task API、Finance API、Schedule API を caller identity 付き tool 経由で呼び出せる
+- 相対日付の解釈前に現在日時取得 tool を使える
+- `task-management`、`money-management`、`schedule-management` の AgentSkills を使える
 
 ### Session 設計
 
@@ -822,7 +1033,7 @@ Agent の現在の役割です。
 例:
 
 ```text
-<LINE userId>:v3
+<LINE userId>:v4
 ```
 
 この仕組みを入れている理由です。
@@ -830,7 +1041,7 @@ Agent の現在の役割です。
 - Runtime 更新後に古い session プロセスが残っている場合の切り分け
 - セッションを意図的に切り替えたい場合の逃げ道
 
-## 12. IAM のポイント
+## 13. IAM のポイント
 
 AgentCore Runtime 実行ロールには次の権限が必要です。
 
@@ -850,7 +1061,13 @@ Lambda2 側には次の権限が必要です。
 
 この `runtime-endpoint/*` が抜けていると、`AccessDeniedException` になります。
 
-## 13. ログと監視
+Dashboard Lambda 側には次の権限が必要です。
+
+- `tasks`, `finance-entries`, `users`, `user-identity-links` の read
+- `user-identity-links` への `PutItem`。初回 `bootstrap-link` 用
+- Google Calendar secret の read
+
+## 14. ログと監視
 
 ### Lambda1 ログ
 
@@ -883,7 +1100,13 @@ aws logs describe-log-groups \
 aws logs tail <agentcore-log-group> --since 10m --follow --region ap-northeast-1
 ```
 
-## 14. よくある詰まりどころ
+Dashboard API のログ:
+
+```bash
+aws logs tail /aws/lambda/dashboard-read-api-handler --since 10m --follow --region ap-northeast-1
+```
+
+## 15. よくある詰まりどころ
 
 ### `strands-agents` が install できない
 
