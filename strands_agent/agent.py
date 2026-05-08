@@ -6,7 +6,9 @@ from strands import Agent, AgentSkills
 from strands.models import BedrockModel
 
 from strands_agent.finance_tools import build_finance_tools
+from strands_agent.schedule_tools import build_schedule_tools
 from strands_agent.task_tools import build_task_tools
+from strands_agent.time_tools import build_time_tools
 
 
 DEFAULT_AWS_REGION = "us-east-1"
@@ -15,8 +17,13 @@ DEFAULT_APP_NAME = "life-os-japanese-assistant"
 DEFAULT_SYSTEM_PROMPT = """あなたは生活OS向けの日本語アシスタントです。
 
 ユーザーの日常会話に日本語で簡潔かつ自然に応答してください。
+テキストだけでなく画像の内容も読み取り、
 家計、予定、健康、買い物、タスク整理など幅広い生活相談を扱えますが、
-タスク管理や家計簿管理が必要な場合は利用可能な skill と tool を使ってください。
+タスク管理、家計簿管理、スケジュール管理が必要な場合は利用可能な skill と tool を使ってください。
+画像から金額・店名・日時が明確なら家計簿管理を優先し、
+やること・締切が明確ならタスク管理を優先し、
+予定や日時付きのイベントならスケジュール管理を優先してください。
+今日、明日、来週、今月など相対的な日時を扱う前には、利用可能なら現在日時取得 tool を使って基準日を確認してください。
 わからないことは断定せず、必要なら確認質問を1つだけ返してください。"""
 
 
@@ -52,7 +59,9 @@ def create_agent(
     )
     task_tools = build_task_tools(provider_type, provider_user_id)
     finance_tools = build_finance_tools(provider_type, provider_user_id)
-    available_tools = [*task_tools, *finance_tools]
+    schedule_tools = build_schedule_tools(provider_type, provider_user_id)
+    time_tools = build_time_tools()
+    available_tools = [*task_tools, *finance_tools, *schedule_tools, *time_tools]
     plugins = [AgentSkills(skills=skills_dir())] if available_tools else []
     return Agent(
         model=model,

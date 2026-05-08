@@ -5,6 +5,7 @@ from aws_cdk import aws_ecr_assets as ecr_assets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_secretsmanager as secretsmanager
+from aws_cdk import aws_s3 as s3
 from constructs import Construct
 
 
@@ -15,6 +16,7 @@ class LineWebhookReceiverStack(Stack):
         construct_id: str,
         task_api_base_url: str,
         finance_api_base_url: str,
+        schedule_api_base_url: str,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -56,6 +58,20 @@ class LineWebhookReceiverStack(Stack):
                 type=dynamodb.AttributeType.STRING,
             ),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+        )
+
+        line_content_bucket = s3.Bucket(
+            self,
+            "LineContentBucket",
+            bucket_name=None,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            lifecycle_rules=[
+                s3.LifecycleRule(
+                    expiration=Duration.days(90),
+                )
+            ],
         )
 
         agent_image = ecr_assets.DockerImageAsset(
@@ -109,6 +125,7 @@ class LineWebhookReceiverStack(Stack):
                 ],
             )
         )
+        line_content_bucket.grant_read(agentcore_runtime_role)
 
         agentcore_runtime = CfnResource(
             self,
@@ -133,6 +150,8 @@ class LineWebhookReceiverStack(Stack):
                     "BEDROCK_MODEL_ID": "jp.anthropic.claude-sonnet-4-6",
                     "TASK_API_BASE_URL": task_api_base_url,
                     "FINANCE_API_BASE_URL": finance_api_base_url,
+                    "SCHEDULE_API_BASE_URL": schedule_api_base_url,
+                    "LINE_CONTENT_BUCKET_NAME": line_content_bucket.bucket_name,
                 },
                 "LifecycleConfiguration": {
                     "IdleRuntimeSessionTimeout": 900,
@@ -164,11 +183,14 @@ class LineWebhookReceiverStack(Stack):
                 "AGENTCORE_RUNTIME_ID": agentcore_runtime_id,
                 "AGENTCORE_AWS_REGION": Stack.of(self).region,
                 "AGENTCORE_FALLBACK_REPLY_TEXT": "今は応答を生成できませんでした。少し時間をおいてもう一度送ってください。",
-                "AGENTCORE_SESSION_NAMESPACE": "v3",
+                "AGENTCORE_IMAGE_PROMPT": "この画像を解析し、必要に応じてタスク管理や家計簿管理の tool を使ってください。曖昧なら確認質問を1つだけ返してください。",
+                "AGENTCORE_SESSION_NAMESPACE": "v4",
+                "LINE_CONTENT_BUCKET_NAME": line_content_bucket.bucket_name,
             },
         )
         channel_access_token.grant_read(processor_function)
         conversation_table.grant_write_data(processor_function)
+        line_content_bucket.grant_put(processor_function)
         processor_function.add_to_role_policy(
             iam.PolicyStatement(
                 actions=["bedrock-agentcore:InvokeAgentRuntime"],
@@ -233,6 +255,12 @@ class LineWebhookReceiverStack(Stack):
             "LineConversationEventsTableName",
             value=conversation_table.table_name,
             description="DynamoDB table name for LINE conversation events.",
+        )
+        CfnOutput(
+            self,
+            "LineContentBucketName",
+            value=line_content_bucket.bucket_name,
+            description="S3 bucket name for LINE image content uploads.",
         )
         CfnOutput(
             self,

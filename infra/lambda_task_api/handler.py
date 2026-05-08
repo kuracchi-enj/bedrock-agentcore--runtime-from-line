@@ -3,13 +3,21 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal
+from pathlib import Path
 
 import boto3
-from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
+
+_shared_python_dir = Path(__file__).resolve().parents[1] / "lambda_shared" / "python"
+if _shared_python_dir.exists() and str(_shared_python_dir) not in sys.path:
+    sys.path.append(str(_shared_python_dir))
+
+from life_os_shared.common import error_response, get_query_param, parse_json_body, response
+from life_os_shared.identity import resolve_internal_user_id_from_line_headers
+from life_os_shared.tasks import deserialize_item, list_tasks_for_user, task_to_response
 
 
 logger = logging.getLogger()
@@ -37,34 +45,6 @@ def user_created_at_index_name() -> str:
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def response(status_code: int, body: dict | None = None) -> dict:
-    payload = ""
-    if body is not None:
-        payload = json.dumps(body, ensure_ascii=False)
-    return {
-        "statusCode": status_code,
-        "headers": {"Content-Type": "application/json"},
-        "body": payload,
-    }
-
-
-def error_response(status_code: int, message: str) -> dict:
-    return response(status_code, {"message": message})
-
-
-def parse_json_body(event: dict) -> dict:
-    raw_body = event.get("body") or ""
-    if not raw_body:
-        return {}
-    try:
-        payload = json.loads(raw_body)
-    except json.JSONDecodeError as exc:
-        raise ValueError("request body must be valid JSON") from exc
-    if not isinstance(payload, dict):
-        raise ValueError("request body must be a JSON object")
-    return payload
 
 
 def require_non_empty_string(value: object, field_name: str) -> str:
@@ -102,94 +82,13 @@ def normalize_due_date(value: object) -> str:
     return value.strip()
 
 
-def deserialize_item(item: dict | None) -> dict | None:
-    if item is None:
-        return None
-    return json.loads(json.dumps(item, default=_decimal_default))
-
-
-def _decimal_default(value):
-    if isinstance(value, Decimal):
-        if value % 1 == 0:
-            return int(value)
-        return float(value)
-    raise TypeError(f"unsupported type: {type(value)!r}")
-
-
-def task_to_response(item: dict) -> dict:
-    return {
-        "taskId": item["task_id"],
-        "title": item["title"],
-        "description": item["description"],
-        "status": item["status"],
-        "dueDate": item["due_date"],
-        "createdAt": item["created_at"],
-        "updatedAt": item["updated_at"],
-    }
-
-
-def get_query_param(event: dict, key: str) -> str | None:
-    params = event.get("queryStringParameters") or {}
-    value = params.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        return None
-    trimmed = value.strip()
-    return trimmed or None
-
-
-def get_header(event: dict, key: str) -> str | None:
-    headers = event.get("headers") or {}
-    for actual_key, actual_value in headers.items():
-        if isinstance(actual_key, str) and actual_key.lower() == key.lower():
-            if isinstance(actual_value, str):
-                trimmed = actual_value.strip()
-                return trimmed or None
-    return None
-
-
-def normalize_provider(provider_type: str) -> str:
-    normalized = provider_type.strip().lower()
-    if normalized != "line":
-        raise ValueError("provider type must be line")
-    return normalized
-
-
-def build_provider_identity_key(provider_type: str, provider_user_id: str) -> str:
-    return f"{provider_type.upper()}#{provider_user_id}"
-
-
-def resolve_internal_user_id(event: dict) -> str:
-    provider_type_raw = get_header(event, "X-Provider-Type")
-    provider_user_id = get_header(event, "X-Provider-User-Id")
-
-    if not provider_type_raw or not provider_user_id:
-        raise PermissionError("caller identity is required")
-
-    provider_type = normalize_provider(provider_type_raw)
-    link_result = user_identity_links_table().get_item(
-        Key={
-            "provider_identity_key": build_provider_identity_key(provider_type, provider_user_id),
-        }
-    )
-    link_item = deserialize_item(link_result.get("Item"))
-    if link_item is None:
-        raise PermissionError("identity link not found")
-
-    user_id = link_item["user_id"]
-    user_result = users_table().get_item(Key={"user_id": user_id})
-    user_item = deserialize_item(user_result.get("Item"))
-    if user_item is None:
-        raise PermissionError("user not found")
-    if user_item.get("status") != "active":
-        raise PermissionError("user is not active")
-    return user_id
-
-
 def create_task(event: dict) -> dict:
     payload = parse_json_body(event)
-    user_id = resolve_internal_user_id(event)
+    user_id = resolve_internal_user_id_from_line_headers(
+        event,
+        users_table=users_table(),
+        user_identity_links_table=user_identity_links_table(),
+    )
     title = require_non_empty_string(payload.get("title"), "title")
     description = normalize_optional_string(payload.get("description"), "description")
     status = normalize_status(payload.get("status"), required=True)
@@ -210,24 +109,29 @@ def create_task(event: dict) -> dict:
 
 
 def list_tasks(event: dict) -> dict:
-    user_id = resolve_internal_user_id(event)
+    user_id = resolve_internal_user_id_from_line_headers(
+        event,
+        users_table=users_table(),
+        user_identity_links_table=user_identity_links_table(),
+    )
     status_filter = get_query_param(event, "status")
     if status_filter is not None:
         normalize_status(status_filter, required=False)
-
-    query_result = table().query(
-        IndexName=user_created_at_index_name(),
-        KeyConditionExpression=Key("user_id").eq(user_id),
-        ScanIndexForward=False,
+    items = list_tasks_for_user(
+        table=table(),
+        index_name=user_created_at_index_name(),
+        user_id=user_id,
+        status_filter=status_filter,
     )
-    items = [task_to_response(deserialize_item(item)) for item in query_result.get("Items", [])]
-    if status_filter is not None:
-        items = [item for item in items if item["status"] == status_filter]
     return response(200, {"tasks": items})
 
 
 def get_task(event: dict, task_id: str) -> dict:
-    user_id = resolve_internal_user_id(event)
+    user_id = resolve_internal_user_id_from_line_headers(
+        event,
+        users_table=users_table(),
+        user_identity_links_table=user_identity_links_table(),
+    )
     result = table().get_item(Key={"task_id": task_id})
     item = deserialize_item(result.get("Item"))
     if item is None or item["user_id"] != user_id:
@@ -236,7 +140,11 @@ def get_task(event: dict, task_id: str) -> dict:
 
 
 def update_task(event: dict, task_id: str) -> dict:
-    user_id = resolve_internal_user_id(event)
+    user_id = resolve_internal_user_id_from_line_headers(
+        event,
+        users_table=users_table(),
+        user_identity_links_table=user_identity_links_table(),
+    )
     payload = parse_json_body(event)
     existing = table().get_item(Key={"task_id": task_id}).get("Item")
     current_item = deserialize_item(existing)
@@ -271,7 +179,11 @@ def update_task(event: dict, task_id: str) -> dict:
 
 
 def delete_task_for_user(event: dict, task_id: str) -> dict:
-    user_id = resolve_internal_user_id(event)
+    user_id = resolve_internal_user_id_from_line_headers(
+        event,
+        users_table=users_table(),
+        user_identity_links_table=user_identity_links_table(),
+    )
     existing = table().get_item(Key={"task_id": task_id}).get("Item")
     current_item = deserialize_item(existing)
     if current_item is None or current_item["user_id"] != user_id:

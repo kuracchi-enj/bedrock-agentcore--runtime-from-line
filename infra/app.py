@@ -17,6 +17,7 @@ LineWebhookReceiverStack(
     "LineWebhookReceiverStack",
     task_api_base_url=task_management_stack.task_api_base_url,
     finance_api_base_url=task_management_stack.finance_api_base_url,
+    schedule_api_base_url=task_management_stack.schedule_api_base_url,
 )
 
 app.synth()

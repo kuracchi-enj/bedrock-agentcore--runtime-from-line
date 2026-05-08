@@ -11,6 +11,7 @@ allowed-tools:
 ---
 
 Use this skill when the user asks to record income or expenses, review household finances, or correct an existing finance entry.
+This also applies when an uploaded image clearly contains a receipt, invoice, payment screen, or other expense/income evidence.
 
 You must follow these rules:
 
@@ -22,3 +23,4 @@ You must follow these rules:
 6. When the user asks what they spent or earned, call `list_finance_entries`.
 7. If multiple entries could match an update or delete request, ask one short clarification question before changing data.
 8. Keep responses concise and in Japanese.
+9. If the request starts from an image, extract only what is reasonably clear from the image and ask for one clarification if key finance fields are missing.

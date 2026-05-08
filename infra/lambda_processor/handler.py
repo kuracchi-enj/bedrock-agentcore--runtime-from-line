@@ -13,10 +13,22 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 dynamodb = boto3.resource("dynamodb")
 secretsmanager = boto3.client("secretsmanager")
+s3 = boto3.client("s3")
 agentcore = None
 _secret_cache = {}
 
 FALLBACK_REPLY_TEXT = "今は応答を生成できませんでした。少し時間をおいてもう一度送ってください。"
+IMAGE_ANALYSIS_PROMPT = (
+    "この画像を解析し、必要に応じてタスク管理や家計簿管理の tool を使ってください。"
+    "曖昧なら確認質問を1つだけ返してください。"
+)
+LINE_CONTENT_API_BASE_URL = "https://api-data.line.me/v2/bot/message"
+SUPPORTED_IMAGE_CONTENT_TYPES = {
+    "image/jpeg": "jpeg",
+    "image/png": "png",
+    "image/gif": "gif",
+    "image/webp": "webp",
+}
 
 
 def get_secret(secret_name_env: str) -> str:
@@ -33,6 +45,10 @@ def get_secret(secret_name_env: str) -> str:
 
 def table():
     return dynamodb.Table(os.environ["CONVERSATION_TABLE_NAME"])
+
+
+def s3_client():
+    return s3
 
 
 def agentcore_client():
@@ -92,21 +108,43 @@ def get_fallback_reply_text() -> str:
     return os.environ.get("AGENTCORE_FALLBACK_REPLY_TEXT", FALLBACK_REPLY_TEXT)
 
 
+def get_image_analysis_prompt() -> str:
+    return os.environ.get("AGENTCORE_IMAGE_PROMPT", IMAGE_ANALYSIS_PROMPT)
+
+
+def get_line_content_bucket_name() -> str:
+    return os.environ["LINE_CONTENT_BUCKET_NAME"]
+
+
 def put_item(item: dict) -> None:
     table().put_item(Item=item)
 
 
-def store_incoming_event(request_id: str, destination: str | None, line_event: dict) -> None:
+def store_incoming_event(
+    request_id: str,
+    destination: str | None,
+    line_event: dict,
+    *,
+    content_type: str = "",
+    s3_bucket: str = "",
+    s3_key: str = "",
+) -> None:
     message = line_event.get("message") or {}
     source = line_event.get("source") or {}
     event_id = line_event.get("webhookEventId", "unknown")
     timestamp_ms = line_event.get("timestamp")
+    content_provider = message.get("contentProvider") or {}
     item = {
         "pk": build_partition_key(line_event),
         "sk": build_sort_key(timestamp_ms, "incoming", event_id),
         "event_kind": "incoming",
         "webhook_event_id": event_id,
         "message_type": message.get("type", "unknown"),
+        "line_message_id": message.get("id", ""),
+        "content_provider_type": content_provider.get("type", ""),
+        "content_type": content_type,
+        "s3_bucket": s3_bucket,
+        "s3_key": s3_key,
         "text": message.get("text", ""),
         "source_type": source.get("type", "unknown"),
         "line_user_id": source.get("userId", ""),
@@ -180,28 +218,171 @@ def parse_agentcore_response_body(body: str) -> str:
     raise ValueError("agentcore response did not contain a text message")
 
 
-def invoke_agentcore_runtime(runtime_session_id: str, line_user_id: str, text: str) -> str:
+def build_agentcore_payload(
+    *,
+    prompt: str,
+    line_user_id: str,
+    attachments: list[dict] | None = None,
+) -> bytes:
+    payload = {
+        "prompt": prompt,
+        "identity": {
+            "providerType": "line",
+            "providerUserId": line_user_id,
+        },
+    }
+    if attachments:
+        payload["attachments"] = attachments
+    return json.dumps(payload).encode("utf-8")
+
+
+def invoke_agentcore_runtime(
+    runtime_session_id: str,
+    line_user_id: str,
+    prompt: str,
+    *,
+    attachments: list[dict] | None = None,
+) -> str:
     runtime_arn = os.environ["AGENTCORE_RUNTIME_ARN"]
     response = agentcore_client().invoke_agent_runtime(
         agentRuntimeArn=runtime_arn,
         runtimeSessionId=runtime_session_id,
         contentType="application/json",
         accept="application/json",
-        payload=json.dumps(
-            {
-                "prompt": text,
-                "identity": {
-                    "providerType": "line",
-                    "providerUserId": line_user_id,
-                },
-            }
-        ).encode("utf-8"),
+        payload=build_agentcore_payload(
+            prompt=prompt,
+            line_user_id=line_user_id,
+            attachments=attachments,
+        ),
     )
     status_code = response.get("statusCode", 500)
     body = response["response"].read().decode("utf-8")
     if status_code >= 400:
         raise RuntimeError(f"agentcore runtime returned status {status_code}")
     return parse_agentcore_response_body(body)
+
+
+def normalize_image_content_type(content_type: str | None) -> tuple[str, str]:
+    normalized = (content_type or "").split(";", 1)[0].strip().lower()
+    image_format = SUPPORTED_IMAGE_CONTENT_TYPES.get(normalized)
+    if not image_format:
+        raise ValueError(f"unsupported image content type: {content_type or 'unknown'}")
+    return normalized, image_format
+
+
+def fetch_line_message_content(message_id: str) -> tuple[bytes, str]:
+    channel_access_token = get_secret("LINE_CHANNEL_ACCESS_TOKEN_NAME")
+    req = request.Request(
+        f"{LINE_CONTENT_API_BASE_URL}/{message_id}/content",
+        headers={"Authorization": f"Bearer {channel_access_token}"},
+        method="GET",
+    )
+    with request.urlopen(req, timeout=15) as response:
+        return response.read(), response.headers.get("Content-Type", "")
+
+
+def build_image_object_key(line_event: dict, image_format: str) -> str:
+    source = line_event.get("source") or {}
+    timestamp_ms = line_event.get("timestamp")
+    if timestamp_ms is None:
+        timestamp = datetime.now(timezone.utc)
+    else:
+        timestamp = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+    line_user_id = source.get("userId", "unknown-user")
+    webhook_event_id = line_event.get("webhookEventId", "unknown-event")
+    message = line_event.get("message") or {}
+    message_id = message.get("id", "unknown-message")
+    return (
+        "line-content/images/"
+        f"{line_user_id}/{timestamp:%Y/%m/%d}/{webhook_event_id}-{message_id}.{image_format}"
+    )
+
+
+def upload_image_to_s3(
+    *,
+    line_event: dict,
+    image_bytes: bytes,
+    content_type: str,
+    image_format: str,
+) -> tuple[str, str]:
+    bucket_name = get_line_content_bucket_name()
+    object_key = build_image_object_key(line_event, image_format)
+    source = line_event.get("source") or {}
+    message = line_event.get("message") or {}
+    s3_client().put_object(
+        Bucket=bucket_name,
+        Key=object_key,
+        Body=image_bytes,
+        ContentType=content_type,
+        Metadata={
+            "line_user_id": source.get("userId", ""),
+            "webhook_event_id": line_event.get("webhookEventId", ""),
+            "line_message_id": message.get("id", ""),
+            "content_type": content_type,
+            "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    return bucket_name, object_key
+
+
+def build_image_attachment(
+    *,
+    line_event: dict,
+    s3_bucket: str,
+    s3_key: str,
+    content_type: str,
+) -> dict:
+    message = line_event.get("message") or {}
+    return {
+        "type": "image",
+        "s3Bucket": s3_bucket,
+        "s3Key": s3_key,
+        "mediaType": content_type,
+        "lineMessageId": message.get("id", ""),
+    }
+
+
+def process_text_message(line_event: dict, runtime_session_id: str, line_user_id: str) -> str:
+    message = line_event.get("message") or {}
+    text = message.get("text")
+    if text is None:
+        raise ValueError("text message body is required")
+    return invoke_agentcore_runtime(runtime_session_id, line_user_id, text)
+
+
+def process_image_message(line_event: dict, runtime_session_id: str, line_user_id: str) -> tuple[str, str, str, str]:
+    message = line_event.get("message") or {}
+    content_provider = message.get("contentProvider") or {}
+    provider_type = content_provider.get("type", "")
+    if provider_type != "line":
+        raise ValueError(f"unsupported image content provider: {provider_type or 'unknown'}")
+
+    message_id = message.get("id")
+    if not message_id:
+        raise ValueError("image message id is required")
+
+    image_bytes, raw_content_type = fetch_line_message_content(message_id)
+    content_type, image_format = normalize_image_content_type(raw_content_type)
+    s3_bucket, s3_key = upload_image_to_s3(
+        line_event=line_event,
+        image_bytes=image_bytes,
+        content_type=content_type,
+        image_format=image_format,
+    )
+    reply_text = invoke_agentcore_runtime(
+        runtime_session_id,
+        line_user_id,
+        get_image_analysis_prompt(),
+        attachments=[
+            build_image_attachment(
+                line_event=line_event,
+                s3_bucket=s3_bucket,
+                s3_key=s3_key,
+                content_type=content_type,
+            )
+        ],
+    )
+    return reply_text, content_type, s3_bucket, s3_key
 
 
 def main(event, context):
@@ -214,19 +395,21 @@ def main(event, context):
 
     for line_event in events:
         handled += 1
-        store_incoming_event(request_id, destination, line_event)
         webhook_event_id = line_event.get("webhookEventId", "unknown")
 
         if line_event.get("type") != "message":
+            store_incoming_event(request_id, destination, line_event)
             continue
 
         message = line_event.get("message") or {}
-        if message.get("type") != "text":
+        message_type = message.get("type")
+        if message_type not in {"text", "image"}:
+            store_incoming_event(request_id, destination, line_event)
             continue
 
         reply_token = line_event.get("replyToken")
-        text = message.get("text")
-        if not reply_token or text is None:
+        if not reply_token:
+            store_incoming_event(request_id, destination, line_event)
             continue
 
         reply_attempted += 1
@@ -234,49 +417,72 @@ def main(event, context):
         line_user_id = (line_event.get("source") or {}).get("userId")
         reply_text = get_fallback_reply_text()
         agentcore_success = False
+        incoming_content_type = ""
+        incoming_s3_bucket = ""
+        incoming_s3_key = ""
 
         try:
             if not runtime_session_id or not line_user_id:
                 raise ValueError("LINE userId is required for runtime session")
 
-            reply_text = invoke_agentcore_runtime(runtime_session_id, line_user_id, text)
+            if message_type == "text":
+                reply_text = process_text_message(line_event, runtime_session_id, line_user_id)
+            else:
+                reply_text, incoming_content_type, incoming_s3_bucket, incoming_s3_key = process_image_message(
+                    line_event,
+                    runtime_session_id,
+                    line_user_id,
+                )
             agentcore_success = True
         except Exception:
             logger.exception(
-                "AgentCore invocation failed request_id=%s webhook_event_id=%s runtime_session_id=%s",
+                "AgentCore invocation failed request_id=%s webhook_event_id=%s runtime_session_id=%s message_type=%s",
                 request_id,
                 webhook_event_id,
                 runtime_session_id or "unknown",
+                message_type,
             )
+
+        store_incoming_event(
+            request_id,
+            destination,
+            line_event,
+            content_type=incoming_content_type,
+            s3_bucket=incoming_s3_bucket,
+            s3_key=incoming_s3_key,
+        )
 
         try:
             reply_text_message(reply_token, reply_text)
             store_outgoing_event(request_id, destination, line_event, reply_text)
             reply_success += 1
             logger.info(
-                "Processed LINE text message request_id=%s webhook_event_id=%s runtime_session_id=%s agentcore_success=%s reply_success=%s",
+                "Processed LINE message request_id=%s webhook_event_id=%s runtime_session_id=%s message_type=%s agentcore_success=%s reply_success=%s",
                 request_id,
                 webhook_event_id,
                 runtime_session_id or "unknown",
+                message_type,
                 agentcore_success,
                 True,
             )
         except error.HTTPError as exc:
             response_body = exc.read().decode("utf-8", errors="replace")
             logger.error(
-                "LINE reply API failed request_id=%s webhook_event_id=%s runtime_session_id=%s status=%s body=%s",
+                "LINE reply API failed request_id=%s webhook_event_id=%s runtime_session_id=%s message_type=%s status=%s body=%s",
                 request_id,
                 webhook_event_id,
                 runtime_session_id or "unknown",
+                message_type,
                 exc.code,
                 response_body,
             )
         except error.URLError:
             logger.exception(
-                "LINE reply API network error request_id=%s webhook_event_id=%s runtime_session_id=%s",
+                "LINE reply API network error request_id=%s webhook_event_id=%s runtime_session_id=%s message_type=%s",
                 request_id,
                 webhook_event_id,
                 runtime_session_id or "unknown",
+                message_type,
             )
 
     logger.info(

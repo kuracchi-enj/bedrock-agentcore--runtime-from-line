@@ -2,6 +2,7 @@ from aws_cdk import CfnOutput, CfnParameter, CustomResource, Duration, Stack
 from aws_cdk import aws_apigateway as apigateway
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import custom_resources as cr
 from constructs import Construct
 
@@ -28,6 +29,49 @@ class TaskManagementStack(Stack):
             type="String",
             description="LINE userId to link to the initial seeded user.",
         )
+        google_calendar_client_id = CfnParameter(
+            self,
+            "GoogleCalendarClientId",
+            type="String",
+            default="149215056848-nt9j55glaeir1852p48em6pka628dhd5.apps.googleusercontent.com",
+            description="OAuth client ID for Google Calendar API access.",
+        )
+        google_calendar_id = CfnParameter(
+            self,
+            "GoogleCalendarId",
+            type="String",
+            default="primary",
+            description="Target Google Calendar ID. Use primary for the authenticated user's primary calendar.",
+        )
+        google_client_secret_secret_name = CfnParameter(
+            self,
+            "GoogleClientSecretSecretName",
+            type="String",
+            default="google-calendar/client-secret",
+            description="Secrets Manager secret name containing the Google OAuth client secret.",
+        )
+        google_refresh_token_secret_name = CfnParameter(
+            self,
+            "GoogleRefreshTokenSecretName",
+            type="String",
+            default="google-calendar/refresh-token",
+            description="Secrets Manager secret name containing the Google OAuth refresh token.",
+        )
+
+        self.initial_user_id = initial_user_id.value_as_string
+        self.google_calendar_client_id = google_calendar_client_id.value_as_string
+        self.google_calendar_id = google_calendar_id.value_as_string
+        self.google_client_secret_secret_name = google_client_secret_secret_name.value_as_string
+        self.google_refresh_token_secret_name = google_refresh_token_secret_name.value_as_string
+
+        shared_lambda_layer = lambda_.LayerVersion(
+            self,
+            "LifeOsSharedLambdaLayer",
+            compatible_runtimes=[lambda_.Runtime.PYTHON_3_12],
+            code=lambda_.Code.from_asset("infra/lambda_shared"),
+            description="Shared helpers for Life OS Lambda handlers.",
+        )
+        self.shared_lambda_layer = shared_lambda_layer
 
         task_table = dynamodb.Table(
             self,
@@ -115,6 +159,7 @@ class TaskManagementStack(Stack):
             runtime=lambda_.Runtime.PYTHON_3_12,
             handler="handler.main",
             code=lambda_.Code.from_asset("infra/lambda_task_api"),
+            layers=[shared_lambda_layer],
             timeout=Duration.seconds(29),
             environment={
                 "TASK_TABLE_NAME": task_table.table_name,
@@ -156,6 +201,7 @@ class TaskManagementStack(Stack):
             runtime=lambda_.Runtime.PYTHON_3_12,
             handler="handler.main",
             code=lambda_.Code.from_asset("infra/lambda_finance_api"),
+            layers=[shared_lambda_layer],
             timeout=Duration.seconds(29),
             environment={
                 "FINANCE_TABLE_NAME": finance_table.table_name,
@@ -167,6 +213,43 @@ class TaskManagementStack(Stack):
         finance_table.grant_read_write_data(finance_api_function)
         users_table.grant_read_data(finance_api_function)
         user_identity_links_table.grant_read_data(finance_api_function)
+
+        google_client_secret = secretsmanager.Secret.from_secret_name_v2(
+            self,
+            "GoogleCalendarClientSecret",
+            google_client_secret_secret_name.value_as_string,
+        )
+        google_refresh_token = secretsmanager.Secret.from_secret_name_v2(
+            self,
+            "GoogleCalendarRefreshToken",
+            google_refresh_token_secret_name.value_as_string,
+        )
+
+        schedule_api_function = lambda_.Function(
+            self,
+            "ScheduleApiFunction",
+            function_name="schedule-api-handler",
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            handler="handler.main",
+            code=lambda_.Code.from_asset("infra/lambda_schedule_api"),
+            layers=[shared_lambda_layer],
+            timeout=Duration.seconds(29),
+            environment={
+                "USERS_TABLE_NAME": users_table.table_name,
+                "USER_IDENTITY_LINKS_TABLE_NAME": user_identity_links_table.table_name,
+                "GOOGLE_CLIENT_ID": google_calendar_client_id.value_as_string,
+                "GOOGLE_CLIENT_SECRET_SECRET_NAME": google_client_secret.secret_name,
+                "GOOGLE_REFRESH_TOKEN_SECRET_NAME": google_refresh_token.secret_name,
+                "GOOGLE_CALENDAR_ID": google_calendar_id.value_as_string,
+                "GOOGLE_TOKEN_URL": "https://oauth2.googleapis.com/token",
+                "GOOGLE_CALENDAR_API_BASE_URL": "https://www.googleapis.com/calendar/v3",
+                "SCHEDULE_DEFAULT_TIMEZONE": "Asia/Tokyo",
+            },
+        )
+        users_table.grant_read_data(schedule_api_function)
+        user_identity_links_table.grant_read_data(schedule_api_function)
+        google_client_secret.grant_read(schedule_api_function)
+        google_refresh_token.grant_read(schedule_api_function)
 
         api = apigateway.RestApi(
             self,
@@ -201,8 +284,25 @@ class TaskManagementStack(Stack):
         finance_entry_resource.add_method("PUT", finance_integration)
         finance_entry_resource.add_method("DELETE", finance_integration)
 
+        schedule_events_resource = api.root.add_resource("schedule-events")
+        schedule_event_resource = schedule_events_resource.add_resource("{eventId}")
+        schedule_integration = apigateway.LambdaIntegration(schedule_api_function)
+
+        schedule_events_resource.add_method("POST", schedule_integration)
+        schedule_events_resource.add_method("GET", schedule_integration)
+        schedule_event_resource.add_method("GET", schedule_integration)
+        schedule_event_resource.add_method("PUT", schedule_integration)
+        schedule_event_resource.add_method("DELETE", schedule_integration)
+
         self.task_api_base_url = f"{api.url}tasks"
         self.finance_api_base_url = f"{api.url}finance-entries"
+        self.schedule_api_base_url = f"{api.url}schedule-events"
+        self.task_table = task_table
+        self.finance_table = finance_table
+        self.users_table = users_table
+        self.user_identity_links_table = user_identity_links_table
+        self.google_client_secret = google_client_secret
+        self.google_refresh_token = google_refresh_token
 
         CfnOutput(
             self,
@@ -227,6 +327,12 @@ class TaskManagementStack(Stack):
             "FinanceEntriesApiBaseUrl",
             value=self.finance_api_base_url,
             description="Base URL for the finance entries API.",
+        )
+        CfnOutput(
+            self,
+            "ScheduleEventsApiBaseUrl",
+            value=self.schedule_api_base_url,
+            description="Base URL for the schedule events API.",
         )
         CfnOutput(
             self,
