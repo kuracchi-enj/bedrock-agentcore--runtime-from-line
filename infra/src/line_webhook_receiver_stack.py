@@ -127,6 +127,34 @@ class LineWebhookReceiverStack(Stack):
         )
         line_content_bucket.grant_read(agentcore_runtime_role)
 
+        agentcore_memory = CfnResource(
+            self,
+            "LifeOsAgentCoreMemory",
+            type="AWS::BedrockAgentCore::Memory",
+            properties={
+                "Name": "LifeOsAssistantMemory",
+                "Description": "Short-term memory for the Life OS LINE assistant.",
+                "EventExpiryDuration": 30,
+                "Tags": {
+                    "Application": "life-os-assistant",
+                    "Purpose": "conversation-memory",
+                },
+            },
+        )
+        agentcore_memory_arn = agentcore_memory.get_att("MemoryArn").to_string()
+        agentcore_memory_id = agentcore_memory.get_att("MemoryId").to_string()
+        agentcore_runtime_role.add_to_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "bedrock-agentcore:CreateEvent",
+                    "bedrock-agentcore:GetEvent",
+                    "bedrock-agentcore:ListEvents",
+                    "bedrock-agentcore:ListSessions",
+                ],
+                resources=[agentcore_memory_arn],
+            )
+        )
+
         agentcore_runtime = CfnResource(
             self,
             "LifeOsAgentCoreRuntime",
@@ -152,6 +180,10 @@ class LineWebhookReceiverStack(Stack):
                     "FINANCE_API_BASE_URL": finance_api_base_url,
                     "SCHEDULE_API_BASE_URL": schedule_api_base_url,
                     "LINE_CONTENT_BUCKET_NAME": line_content_bucket.bucket_name,
+                    "AGENTCORE_MEMORY_ID": agentcore_memory_id,
+                    "AGENTCORE_MEMORY_REGION": Stack.of(self).region,
+                    "AGENTCORE_MEMORY_MAX_EVENTS": "10",
+                    "AGENTCORE_MEMORY_DEBUG": "false",
                 },
                 "LifecycleConfiguration": {
                     "IdleRuntimeSessionTimeout": 900,
@@ -184,7 +216,7 @@ class LineWebhookReceiverStack(Stack):
                 "AGENTCORE_AWS_REGION": Stack.of(self).region,
                 "AGENTCORE_FALLBACK_REPLY_TEXT": "今は応答を生成できませんでした。少し時間をおいてもう一度送ってください。",
                 "AGENTCORE_IMAGE_PROMPT": "この画像を解析し、必要に応じてタスク管理や家計簿管理の tool を使ってください。曖昧なら確認質問を1つだけ返してください。",
-                "AGENTCORE_SESSION_NAMESPACE": "v4",
+                "AGENTCORE_SESSION_NAMESPACE": "v8",
                 "LINE_CONTENT_BUCKET_NAME": line_content_bucket.bucket_name,
             },
         )
@@ -255,6 +287,18 @@ class LineWebhookReceiverStack(Stack):
             "LineConversationEventsTableName",
             value=conversation_table.table_name,
             description="DynamoDB table name for LINE conversation events.",
+        )
+        CfnOutput(
+            self,
+            "LifeOsAgentCoreMemoryArn",
+            value=agentcore_memory_arn,
+            description="AgentCore Memory ARN for conversation state.",
+        )
+        CfnOutput(
+            self,
+            "LifeOsAgentCoreMemoryId",
+            value=agentcore_memory_id,
+            description="AgentCore Memory ID for conversation state.",
         )
         CfnOutput(
             self,

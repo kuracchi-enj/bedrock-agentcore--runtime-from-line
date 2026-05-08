@@ -78,7 +78,7 @@ class LambdaProcessorTests(unittest.TestCase):
         os.environ["AGENTCORE_AWS_REGION"] = "us-east-1"
         os.environ["AGENTCORE_FALLBACK_REPLY_TEXT"] = "fallback"
         os.environ["AGENTCORE_IMAGE_PROMPT"] = "analyze image"
-        os.environ["AGENTCORE_SESSION_NAMESPACE"] = "v4"
+        os.environ["AGENTCORE_SESSION_NAMESPACE"] = "v5"
 
         self.table = FakeTable()
         self.fake_s3 = FakeS3()
@@ -150,11 +150,12 @@ class LambdaProcessorTests(unittest.TestCase):
 
         self.assertEqual(response["reply_status"], "success")
         self.assertEqual(len(self.agentcore_payloads), 1)
-        self.assertEqual(self.agentcore_payloads[0]["runtimeSessionId"], "U123:v4")
+        self.assertEqual(self.agentcore_payloads[0]["runtimeSessionId"], "U123:v5")
         self.assertEqual(
             json.loads(self.agentcore_payloads[0]["payload"].decode("utf-8")),
             {
                 "prompt": "こんにちは",
+                "runtimeSessionId": "U123:v5",
                 "identity": {
                     "providerType": "line",
                     "providerUserId": "U123",
@@ -256,6 +257,7 @@ class LambdaProcessorTests(unittest.TestCase):
         self.assertEqual(s3_put["ContentType"], "image/png")
         payload = json.loads(self.agentcore_payloads[0]["payload"].decode("utf-8"))
         self.assertEqual(payload["prompt"], "analyze image")
+        self.assertEqual(payload["runtimeSessionId"], "U123:v5")
         self.assertEqual(
             payload["attachments"],
             [

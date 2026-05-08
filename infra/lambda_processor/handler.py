@@ -222,10 +222,12 @@ def build_agentcore_payload(
     *,
     prompt: str,
     line_user_id: str,
+    runtime_session_id: str,
     attachments: list[dict] | None = None,
 ) -> bytes:
     payload = {
         "prompt": prompt,
+        "runtimeSessionId": runtime_session_id,
         "identity": {
             "providerType": "line",
             "providerUserId": line_user_id,
@@ -244,16 +246,35 @@ def invoke_agentcore_runtime(
     attachments: list[dict] | None = None,
 ) -> str:
     runtime_arn = os.environ["AGENTCORE_RUNTIME_ARN"]
+    payload_bytes = build_agentcore_payload(
+        prompt=prompt,
+        line_user_id=line_user_id,
+        runtime_session_id=runtime_session_id,
+        attachments=attachments,
+    )
+    try:
+        payload_summary = json.loads(payload_bytes.decode("utf-8"))
+    except Exception:
+        payload_summary = {"runtimeSessionId": runtime_session_id, "identity": {"providerUserId": line_user_id}}
+    logger.info(
+        "agentcore_payload_debug runtime_session_id=%s identity=%s attachments=%s",
+        payload_summary.get("runtimeSessionId"),
+        payload_summary.get("identity"),
+        len(payload_summary.get("attachments") or []),
+    )
+    print(
+        "agentcore_payload_debug "
+        f"runtime_session_id={payload_summary.get('runtimeSessionId')} "
+        f"identity={payload_summary.get('identity')} "
+        f"attachments={len(payload_summary.get('attachments') or [])}",
+        flush=True,
+    )
     response = agentcore_client().invoke_agent_runtime(
         agentRuntimeArn=runtime_arn,
         runtimeSessionId=runtime_session_id,
         contentType="application/json",
         accept="application/json",
-        payload=build_agentcore_payload(
-            prompt=prompt,
-            line_user_id=line_user_id,
-            attachments=attachments,
-        ),
+        payload=payload_bytes,
     )
     status_code = response.get("statusCode", 500)
     body = response["response"].read().decode("utf-8")

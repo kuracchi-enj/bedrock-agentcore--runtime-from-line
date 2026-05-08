@@ -709,6 +709,7 @@ python -m unittest tests/test_lambda_processor.py tests/test_runtime_app.py test
 - AgentCore 失敗時にフォールバック文言を返す
 - non-text event は保存のみ行う
 - `AGENTCORE_SESSION_NAMESPACE` を使った session ID 合成
+- AgentCore Memory による短期会話メモリ
 
 ## 8. AWS CDK デプロイ
 
@@ -897,7 +898,7 @@ aws bedrock-agentcore-control get-agent-runtime-endpoint \
 ```bash
 aws bedrock-agentcore invoke-agent-runtime \
   --agent-runtime-arn <LifeOsAgentCoreRuntimeArn> \
-  --runtime-session-id test-session-v4-20260502-000000001 \
+  --runtime-session-id test-session-v8-20260509-000000001 \
   --content-type application/json \
   --accept application/json \
   --payload '{"prompt":"こんにちは","identity":{"providerType":"line","providerUserId":"Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}' \
@@ -1028,17 +1029,26 @@ Agent の現在の役割です。
 
 会話継続には `LINE userId` を使います。
 
-現在の実装では、環境変数 `AGENTCORE_SESSION_NAMESPACE` を足して session id を生成します。
+現在の実装では、環境変数 `AGENTCORE_SESSION_NAMESPACE` を足して session id を生成し、同じ ID を AgentCore Memory の session id にも使います。
 
 例:
 
 ```text
-<LINE userId>:v4
+<LINE userId>:v8
 ```
+
+runtime 側では AgentCore Memory の short-term memory を手動で使います。
+
+- AgentCore Runtime SDK では session id を `context.session_id` から取得する
+- 推論前に `list_events` で直近履歴を読む
+- 取得した履歴を Strands の `messages` に復元する
+- 推論後に user / assistant の発話を `create_event` で保存する
+- `actor_id` は `line:<LINE userId>` を使う
 
 この仕組みを入れている理由です。
 
-- Runtime 更新後に古い session プロセスが残っている場合の切り分け
+- Runtime 更新後に古い session プロセスや memory 文脈が残っている場合の切り分け
+- 削除確認や follow-up の `はい` / `いいえ` を同一会話として扱うため
 - セッションを意図的に切り替えたい場合の逃げ道
 
 ## 13. IAM のポイント
