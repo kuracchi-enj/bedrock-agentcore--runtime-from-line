@@ -1206,3 +1206,16 @@ aws logs tail /aws/lambda/dashboard-read-api-handler --since 10m --follow --regi
   https://docs.aws.amazon.com/cli/latest/reference/bedrock-agentcore-control/get-agent-runtime.html
 - AWS CLI `get-agent-runtime-endpoint`  
   https://docs.aws.amazon.com/goto/aws-cli/bedrock-agentcore-control-2023-06-05/GetAgentRuntimeEndpoint
+
+
+## Webサイト更新 API
+
+Strands Agent から並木サイトの定型コンテンツを更新するための API を追加しました。
+
+- `POST /website-updates`
+- `GET /website-updates`
+- `GET /website-updates/{requestId}`
+- `POST /website-updates/{requestId}/approve`
+- `POST /website-updates/{requestId}/reject`
+
+この API は管理者ユーザーだけが利用でき、GitHub 上の `site-content/site.json` を更新する前提です。

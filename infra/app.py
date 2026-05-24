@@ -10,20 +10,21 @@ app = cdk.App()
 
 task_management_stack = TaskManagementStack(
     app,
-    "TaskManagementStack",
+    'TaskManagementStack',
 )
 
 LineWebhookReceiverStack(
     app,
-    "LineWebhookReceiverStack",
+    'LineWebhookReceiverStack',
     task_api_base_url=task_management_stack.task_api_base_url,
     finance_api_base_url=task_management_stack.finance_api_base_url,
     schedule_api_base_url=task_management_stack.schedule_api_base_url,
+    website_api_base_url=task_management_stack.website_api_base_url,
 )
 
 DashboardStack(
     app,
-    "DashboardStack",
+    'DashboardStack',
     task_management_stack=task_management_stack,
 )
 
