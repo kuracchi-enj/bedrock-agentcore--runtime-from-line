@@ -18,6 +18,9 @@ agentcore = None
 _secret_cache = {}
 
 FALLBACK_REPLY_TEXT = "今は応答を生成できませんでした。少し時間をおいてもう一度送ってください。"
+SESSION_CLEAR_REPLY_TEXT = "セッションをクリアしました。ここから新しい会話として扱います。"
+SESSION_CLEAR_COMMANDS = {"クリア", "clear", "CLEAR", "ｸﾘｱ"}
+SESSION_META_SORT_KEY = "META#SESSION"
 IMAGE_ANALYSIS_PROMPT = (
     "この画像を解析し、必要に応じてタスク管理や家計簿管理の tool を使ってください。"
     "曖昧なら確認質問を1つだけ返してください。"
@@ -92,16 +95,77 @@ def summarize_event(line_event: dict) -> dict:
     }
 
 
-def get_runtime_session_id(line_event: dict) -> str | None:
+def get_line_user_id(line_event: dict) -> str | None:
     source = line_event.get("source") or {}
     user_id = source.get("userId")
+    if not isinstance(user_id, str) or not user_id.strip():
+        return None
+    return user_id.strip()
+
+
+def get_session_meta_partition_key(line_user_id: str) -> str:
+    return f"USER#{line_user_id}"
+
+
+def get_session_meta_item(line_user_id: str) -> dict:
+    response = table().get_item(
+        Key={
+            "pk": get_session_meta_partition_key(line_user_id),
+            "sk": SESSION_META_SORT_KEY,
+        }
+    )
+    item = response.get("Item") or {}
+    return item if isinstance(item, dict) else {}
+
+
+def get_session_version(line_user_id: str) -> str:
+    item = get_session_meta_item(line_user_id)
+    value = item.get("session_version")
+    if not isinstance(value, str):
+        return ""
+    return value.strip()
+
+
+def save_session_version(line_user_id: str, session_version: str, *, request_id: str) -> None:
+    put_item(
+        {
+            "pk": get_session_meta_partition_key(line_user_id),
+            "sk": SESSION_META_SORT_KEY,
+            "session_version": session_version,
+            "request_id": request_id,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+
+
+def reset_runtime_session(line_event: dict, *, request_id: str) -> str | None:
+    line_user_id = get_line_user_id(line_event)
+    if not line_user_id:
+        return None
+    timestamp_ms = line_event.get("timestamp")
+    session_version = str(timestamp_ms or int(datetime.now(timezone.utc).timestamp() * 1000))
+    save_session_version(line_user_id, session_version, request_id=request_id)
+    return session_version
+
+
+def get_runtime_session_id(line_event: dict) -> str | None:
+    user_id = get_line_user_id(line_event)
     if not user_id:
         return None
 
     namespace = os.environ.get("AGENTCORE_SESSION_NAMESPACE", "").strip()
-    if not namespace:
-        return user_id
-    return f"{user_id}:{namespace}"
+    base_session_id = f"{user_id}:{namespace}" if namespace else user_id
+    session_version = get_session_version(user_id)
+    if session_version:
+        return f"{base_session_id}:{session_version}"
+    return base_session_id
+
+
+def is_session_clear_command(text: str | None) -> bool:
+    if not isinstance(text, str):
+        return False
+    normalized = text.strip()
+    return normalized in SESSION_CLEAR_COMMANDS
 
 
 def get_fallback_reply_text() -> str:
@@ -363,11 +427,20 @@ def build_image_attachment(
     }
 
 
-def process_text_message(line_event: dict, runtime_session_id: str, line_user_id: str) -> str:
+def process_text_message(
+    line_event: dict,
+    runtime_session_id: str,
+    line_user_id: str,
+    *,
+    request_id: str,
+) -> str:
     message = line_event.get("message") or {}
     text = message.get("text")
     if text is None:
         raise ValueError("text message body is required")
+    if is_session_clear_command(text):
+        reset_runtime_session(line_event, request_id=request_id)
+        return SESSION_CLEAR_REPLY_TEXT
     return invoke_agentcore_runtime(runtime_session_id, line_user_id, text)
 
 
@@ -435,7 +508,7 @@ def main(event, context):
 
         reply_attempted += 1
         runtime_session_id = get_runtime_session_id(line_event)
-        line_user_id = (line_event.get("source") or {}).get("userId")
+        line_user_id = get_line_user_id(line_event)
         reply_text = get_fallback_reply_text()
         agentcore_success = False
         incoming_content_type = ""
@@ -447,7 +520,12 @@ def main(event, context):
                 raise ValueError("LINE userId is required for runtime session")
 
             if message_type == "text":
-                reply_text = process_text_message(line_event, runtime_session_id, line_user_id)
+                reply_text = process_text_message(
+                    line_event,
+                    runtime_session_id,
+                    line_user_id,
+                    request_id=request_id,
+                )
             else:
                 reply_text, incoming_content_type, incoming_s3_bucket, incoming_s3_key = process_image_message(
                     line_event,

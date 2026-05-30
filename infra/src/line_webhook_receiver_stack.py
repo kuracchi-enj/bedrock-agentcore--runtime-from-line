@@ -222,7 +222,7 @@ class LineWebhookReceiverStack(Stack):
             },
         )
         channel_access_token.grant_read(processor_function)
-        conversation_table.grant_write_data(processor_function)
+        conversation_table.grant_read_write_data(processor_function)
         line_content_bucket.grant_put(processor_function)
         processor_function.add_to_role_policy(
             iam.PolicyStatement(

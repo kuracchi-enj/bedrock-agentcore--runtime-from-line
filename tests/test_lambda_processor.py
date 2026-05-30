@@ -18,6 +18,12 @@ class FakeTable:
     def put_item(self, Item):
         self.items.append(Item)
 
+    def get_item(self, Key):
+        for item in reversed(self.items):
+            if item.get("pk") == Key.get("pk") and item.get("sk") == Key.get("sk"):
+                return {"Item": item}
+        return {}
+
 
 class FakeResponseBody:
     def __init__(self, payload: str):
@@ -177,6 +183,22 @@ class LambdaProcessorTests(unittest.TestCase):
             }
         )
         self.assertEqual(session_id, "U123")
+
+    def test_clear_command_rotates_session_and_skips_agentcore(self):
+        def fake_urlopen(req, timeout):
+            self.line_replies.append(json.loads(req.data.decode("utf-8")))
+            return FakeLineResponse()
+
+        with patch.object(self.handler.request, "urlopen", side_effect=fake_urlopen):
+            response = self.handler.main(self.build_text_event(text="クリア"), SimpleNamespace(aws_request_id="ctx-1"))
+
+        self.assertEqual(response["reply_status"], "success")
+        self.assertEqual(self.line_replies[0]["messages"][0]["text"], self.handler.SESSION_CLEAR_REPLY_TEXT)
+        self.assertEqual(len(self.agentcore_payloads), 0)
+        session_meta = self.table.get_item(Key={"pk": "USER#U123", "sk": self.handler.SESSION_META_SORT_KEY})["Item"]
+        self.assertEqual(session_meta["session_version"], "1714471200000")
+        session_id = self.handler.get_runtime_session_id({"source": {"type": "user", "userId": "U123"}})
+        self.assertEqual(session_id, "U123:v5:1714471200000")
 
     def test_agentcore_failure_falls_back_and_stores_outgoing(self):
         def fake_agentcore_client():
